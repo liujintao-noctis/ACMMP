@@ -1,0 +1,33 @@
+%YAML:1.0
+---
+runtime:
+  device_id: 0
+  cpu_threads: 0
+  gpu_streams: 0
+  gpu_memory_budget_mb: 4096
+  gpu_memory_reserve_mb: 3072
+  host_memory_budget_mb: 8192
+  profile_path: ""
+reconstruction:
+  max_image_size: 1000
+  min_scale_size: 200
+  patch_size: 11
+  radius_increment: 2
+  sigma_spatial: 5.0
+  sigma_color: 3.0
+  top_k: 4
+  patchmatch_iterations: 2
+  geometric_iterations: 2
+  planar_prior: true
+  random_seed: 42
+fusion:
+  min_consistent_views: 2
+  max_reprojection_error_px: 2.0
+  max_relative_depth_error: 0.01
+output:
+  save_depth: true
+  save_normal: true
+  save_cost: false
+  save_point_cloud: true
+  save_intermediate: false
+  save_triangulation: false

@@ -1,0 +1,55 @@
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <opencv2/core.hpp>
+#include <stdexcept>
+#include <vector>
+
+#include "acmmp/acmmp.h"
+#include "cuda/backend.h"
+#include "runtime/thread_pool.h"
+
+namespace acmmp::detail {
+using Clock = std::chrono::steady_clock;
+inline double Ms(Clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+}
+inline void Check(Status status) {
+  if (!status) throw status;
+}
+inline void Cancelled(const std::atomic<bool>& flag) {
+  if (flag) throw Status{Error::kCancelled, "cancelled", "pipeline"};
+}
+using Neighbors = std::vector<std::vector<int>>;
+struct PassDependencies {
+  std::vector<int> pending;
+  Neighbors next;
+  explicit PassDependencies(const Neighbors& refs, bool ordered);
+};
+struct Frame {
+  Camera camera;
+  Lens lens;
+  cv::Mat color, gray;
+};
+struct Maps {
+  cv::Mat packed, cost, depth;
+};
+struct DepthMapStore {
+  std::vector<Maps> data;
+  std::shared_ptr<void> backing;
+  size_t resident_bytes = 0;
+  DepthMapStore(const std::vector<Frame>&, const std::string& scratch, Statistics&);
+};
+void SelectViews(const SparseScene&, const SelectionOptions&, Scene&, SelectionReport&);
+void ValidateCameraAndImage(const Camera&, const ImageView&, uint32_t view_id,
+                            bool derive_depth = false);
+Neighbors ValidateScene(const Scene&, const Options&);
+void ValidateOptions(const Options&);
+Camera ScaleCamera(Camera cam, int edge);
+Lens ToLens(const Camera& cam);
+Prior BuildPlanarPrior(const Maps& maps, const Lens& lens, cv::Mat* mesh = nullptr);
+void FuseDepthMaps(const std::vector<Frame>&, const std::vector<Maps>&, const Neighbors&,
+                   const Options&, ThreadPool&, ResultSink&, Statistics&, const std::atomic<bool>&);
+void RunReconstruction(const Scene&, Options, ResultSink&, Statistics&, const std::atomic<bool>&);
+}  // namespace acmmp::detail

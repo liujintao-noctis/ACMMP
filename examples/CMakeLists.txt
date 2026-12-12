@@ -1,0 +1,6 @@
+add_executable(reconstruct_from_memory reconstruct_from_memory.cc)
+target_link_libraries(reconstruct_from_memory PRIVATE ACMMP::acmmp)
+add_executable(reconstruct_from_files reconstruct_from_files.cc)
+target_link_libraries(reconstruct_from_files PRIVATE acmmp_scene_io)
+add_executable(select_from_memory select_from_memory.cc)
+target_link_libraries(select_from_memory PRIVATE ACMMP::acmmp)

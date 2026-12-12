@@ -1,0 +1,111 @@
+#pragma once
+#include <curand_kernel.h>
+
+#include <cfloat>
+
+#include "cuda/backend.h"
+
+namespace acmmp::detail {
+struct PatchMatchParams {
+  int patch_size, num_images, radius_increment, top_k;
+  float sigma_spatial, sigma_color, depth_min, depth_max;
+  bool geom_consistency, planar_prior, hierarchy;
+  unsigned long long seed;
+  float4* reference;
+};
+struct Inputs {
+  Lens cameras[33];
+  cudaTextureObject_t images[33], depths[33];
+};
+struct Buffers {
+  float4 *planes, *snapshot, *prior;
+  float *cost, *previous, *snapshot_cost;
+  curandState* random;
+  unsigned *selected, *mask;
+};
+}  // namespace acmmp::detail
+#include "patchmatch/depth_filter.cuh"
+#include "patchmatch/matching_cost.cuh"
+#include "patchmatch/plane_hypothesis.cuh"
+#include "patchmatch/propagation.cuh"
+namespace acmmp::detail {
+// Upsample depth and normal together, with the same range and spatial weights.
+__global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
+  int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+  const auto& c = src->cameras[0];
+  if (x >= c.width || y >= c.height) return;
+  // Follow the same pixel-center convention as ScaleCamera and cv::resize.
+  float u = (x + .5f) * w / c.width - .5f, v = (y + .5f) * h / c.height - .5f;
+  auto tex = src->images[0];
+  float center = tex2D<float>(tex, x + .5f, y + .5f);
+  float4 total = {};
+  float weight = 0;
+  for (int j = -2; j <= 2; ++j)
+    for (int i = -2; i <= 2; ++i) {
+      const int r = int(v + .5f) + j, s = int(u + .5f) + i;
+      if (r < 0 || r >= h || s < 0 || s >= w) continue;
+      float4 q = b.snapshot[r * w + s];
+      if (!(q.w > 0)) continue;
+      float d = tex2D<float>(tex, (s + .5f) * c.width / w, (r + .5f) * c.height / h);
+      float a = SpatialGauss(u, v, s, r, .5f) * RangeGauss(fabsf(d - center), 25.5f);
+      total.x += a * q.x;
+      total.y += a * q.y;
+      total.z += a * q.z;
+      total.w += a * q.w;
+      weight += a;
+    }
+  if (weight > 0 && Vec3DotVec3(total, total) > 0) {
+    total.w /= weight;
+    NormalizeVec3(&total);
+  } else {
+    total = {};
+  }
+  b.planes[y * c.width + x] = total;
+}
+
+__global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, bool initial) {
+  int2 pt = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
+  Lens c = src->cameras[0];
+  if (pt.x >= c.width || pt.y >= c.height) return;
+  int i = pt.y * c.width + pt.x;
+  auto* state = b.random + i;
+  curand_init(p.seed + 0x9e3779b97f4a7c15ULL * static_cast<unsigned>(i), 0, 0, state);
+  float4 f;
+  if (!initial || !(b.planes[i].w > 0) ||
+      !isfinite(b.planes[i].x + b.planes[i].y + b.planes[i].z)) {
+    f = GenerateRandomPlaneHypothesis(c, pt, state, p.depth_min, p.depth_max);
+  } else if (p.planar_prior && b.mask[i] && b.cost[i] >= .1f) {
+    f = b.prior[i];
+    float distance = f.w * (.94f + .12f * curand_uniform(state));
+    f = GeneratePerturbedNormal(c, pt, f, state, .06f * M_PI);
+    f.w = distance;
+  } else {
+    f = WorldNormalToCamera(c, b.planes[i]);
+    f.w = PlaneOffsetAtDepth(c, pt, f.w, f);
+  }
+  b.planes[i] = f;
+  b.cost[i] = InitialCostAndSupport(src->images, src->cameras, pt, f, b.selected + i, p);
+  b.previous[i] = b.cost[i];
+}
+
+__device__ int2 CheckerboardPixel(int color) {
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  return make_int2(x, 2 * (blockIdx.y * blockDim.y + threadIdx.y) + ((x + color) & 1));
+}
+
+template <int Capacity>
+__global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, PatchMatchParams p,
+                                                       int iter, int color) {
+  PropagateAndRefine<Capacity>(src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost,
+                               b.planes, b.cost, b.previous, b.random, b.selected, b.prior, b.mask,
+                               CheckerboardPixel(color), p, iter);
+}
+__global__ void FilterDepth(Inputs* src, Buffers b, int color) {
+  MedianFilterDepth(src->cameras, b.planes, b.cost, CheckerboardPixel(color));
+}
+// A zero mask and no photometric support must not become a depth measurement.
+__global__ void RejectUnsupported(Buffers b, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && b.selected[i] == 0 && b.cost[i] >= 2.f) b.planes[i] = make_float4(0, 0, 0, 0);
+}
+}  // namespace acmmp::detail

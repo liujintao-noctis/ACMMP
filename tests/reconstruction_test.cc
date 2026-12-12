@@ -1,0 +1,387 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <numeric>
+
+#include "core/reconstruction_internal.h"
+#include "io/scene_io.h"
+namespace acmmp {
+using namespace detail;
+namespace {
+Scene Synthetic() {
+  static std::vector<uint8_t> pixels(129 * 97);
+  for (int i = 0; i < 129 * 97; ++i) pixels[i] = uint8_t((i * 71 + i / 132) % 256);
+  Scene s;
+  for (uint32_t i : {23, 12, 27, 51}) {
+    View v;
+    v.view_id = i;
+    v.image = {pixels.data(), 127, 97, 129, PixelFormat::kGray8};
+    v.camera = {127,
+                97,
+                {99, 0, 63, 0, 99, 48, 0, 0, 1},
+                {1, 0, 0, .001 * i, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                .2,
+                4};
+    for (uint32_t j : {23, 12, 27, 51})
+      if (i != j) v.source_view_ids.push_back(j);
+    s.views.push_back(v);
+  }
+  return s;
+}
+TEST(Scene, NonContiguous) {
+  auto s = Synthetic();
+  auto refs = ValidateScene(s, {});
+  EXPECT_EQ(refs[1], (std::vector<int>{0, 2, 3}));
+}
+TEST(Scene, InvalidInput) {
+  auto s = Synthetic();
+  auto& v = s.views[0];
+  v.image.stride = 1;
+  EXPECT_THROW(ValidateScene(s, {}), Status);
+  v.image.stride = 129;
+  v.camera.T_cw[0] = -1;
+  EXPECT_THROW(ValidateScene(s, {}), Status);
+  v.camera.T_cw[0] = 1;
+  v.source_view_ids[0] = v.view_id;
+  EXPECT_THROW(ValidateScene(s, {}), Status);
+  v.source_view_ids[0] = 999;
+  EXPECT_THROW(ValidateScene(s, {}), Status);
+  v.source_view_ids[0] = 27;
+  EXPECT_THROW(ValidateScene(s, {}), Status);
+  v.source_view_ids.assign(33, 12);
+  EXPECT_THROW(ValidateScene(s, {}), Status);
+}
+TEST(Scene, PixelCenters) {
+  auto c = ScaleCamera(Synthetic().views[1].camera, 63);
+  EXPECT_EQ(63u, c.width);
+  EXPECT_EQ(48u, c.height);
+  EXPECT_NEAR(31, c.intrinsic[2], 1e-9);
+  EXPECT_NEAR(23.5, c.intrinsic[5], 1e-9);
+}
+TEST(Dependencies, Ordered) {
+  Neighbors refs = {{2, 3}, {2, 3}, {0, 3}, {0, 1}};
+  PassDependencies g(refs, true);
+  EXPECT_EQ(g.pending, (std::vector<int>{0, 0, 1, 2}));
+  EXPECT_EQ(g.next[0], (std::vector<int>{2, 3}));
+  EXPECT_EQ(PassDependencies(refs, false).pending, (std::vector<int>{0, 0, 0, 0}));
+}
+TEST(Cpu, ExceptionAndReuse) {
+  ThreadPool pool(3);
+  std::atomic<int> n{0};
+  EXPECT_THROW(pool.For(30,
+                        [](int i) {
+                          if (i == 7) throw std::logic_error("check");
+                        }),
+               std::logic_error);
+  pool.For(541, [&](int) { n++; });
+  EXPECT_EQ(n, 541);
+}
+TEST(DepthMapStore, Scratch) {
+  std::vector<Frame> f(2);
+  f[0].gray = cv::Mat::ones(17, 13, CV_32F);
+  f[1].gray = cv::Mat::ones(9, 7, CV_32F);
+  Statistics stats;
+  DepthMapStore m(f, std::filesystem::temp_directory_path(), stats);
+  EXPECT_EQ(stats.scratch_bytes, 24u * (17 * 13 + 9 * 7));
+  m.data[1].cost.setTo(1);
+  m.data[1].depth.setTo(2);
+  EXPECT_EQ(m.data[1].cost.at<float>(8, 6), 1.f);
+}
+TEST(Prior, ConstantDepth) {
+  Frame f;
+  auto lens = ToLens(Synthetic().views[0].camera);
+  f.gray = cv::Mat::zeros(97, 127, CV_32F);
+  Statistics stats;
+  DepthMapStore store({f}, "", stats);
+  auto& m = store.data[0];
+  m.packed.setTo(cv::Scalar(0, 0, -1, 1));
+  m.cost.setTo(0);
+  auto p = BuildPlanarPrior(m, lens);
+  EXPECT_GT(std::accumulate(p.mask.begin(), p.mask.end(), 0), 9000);
+  for (size_t i = 0; i < p.mask.size(); ++i)
+    if (p.mask[i]) EXPECT_FLOAT_EQ(p.planes[i * 4 + 3], 1);
+}
+struct Count : ResultSink {
+  std::vector<Point> points;
+  Status OnDepth(const DepthMap&) override { return {}; }
+  Status OnPoints(const Point* p, size_t n) override {
+    points.insert(points.end(), p, p + n);
+    return {};
+  }
+};
+TEST(Fusion, MaskAndOrder) {
+  Frame f;
+  f.lens = ToLens(ScaleCamera(Synthetic().views[0].camera, 13));
+  f.gray = cv::Mat::zeros(f.lens.height, 13, CV_32F);
+  f.color = cv::Mat(f.gray.size(), CV_8UC3, cv::Scalar(20, 100, 25));
+  std::vector<Frame> frames(4, f);
+  Statistics stats;
+  DepthMapStore outputs(frames, "", stats);
+  for (auto& m : outputs.data) {
+    m.packed.setTo(cv::Scalar(0, 0, -1, 1));
+    m.depth.setTo(1);
+  }
+  outputs.data[3].depth.at<float>(0, 0) = 0;
+  std::atomic<bool> cancel{false};
+  Count result;
+  ThreadPool pool(4);
+  FuseDepthMaps(frames, outputs.data, ValidateScene(Synthetic(), {}), {}, pool, result, stats,
+                cancel);
+  ASSERT_EQ(result.points.size(), f.gray.total());
+  EXPECT_EQ(result.points[0].rgb, (std::array<uint8_t, 3>{25, 100, 20}));
+}
+TEST(Api, AdaptiveTopK) {
+  EXPECT_EQ(InitialTopK(0, 8), 8);
+  EXPECT_EQ(InitialTopK(0, 5), 5);
+  EXPECT_EQ(InitialTopK(4, 8), 4);
+  EXPECT_EQ(InitialTopK(8, 2), 2);
+  Reconstructor r;
+  Options o;
+  o.top_k = 0;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  o.top_k = -1;
+  EXPECT_EQ(Error::kInvalidArgument, r.Initialize(o).code);
+  o.top_k = 33;
+  EXPECT_EQ(Error::kInvalidArgument, r.Initialize(o).code);
+}
+TEST(Api, Errors) {
+  Reconstructor r;
+  Result v;
+  EXPECT_EQ(Error::kNotInitialized, r.Reconstruct(Synthetic(), v).code);
+  Options o;
+  o.patch_size = 10;
+  EXPECT_EQ(Error::kInvalidArgument, r.Initialize(o).code);
+  ASSERT_TRUE(bool(r.Initialize({})));
+  EXPECT_EQ(Error::kInvalidArgument, r.Reconstruct({}, v).code);
+#ifndef ACMMP_HAS_CUDA
+  EXPECT_EQ(Error::kNoDevice, r.Reconstruct(Synthetic(), v).code);
+#endif
+}
+#ifdef ACMMP_HAS_CUDA
+TEST(Gpu, AdaptiveUsesAllSources) {
+  Reconstructor r;
+  Scene scene = Synthetic();
+  scene.views[0].source_view_ids.pop_back();
+  Result a, b;
+  Options o;
+  o.top_k = 0;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  ASSERT_TRUE(bool(r.Reconstruct(scene, a)));
+  o.top_k = 3;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  ASSERT_TRUE(bool(r.Reconstruct(scene, b)));
+  ASSERT_EQ(a.statistics.views.size(), scene.views.size());
+  for (size_t i = 0; i < scene.views.size(); ++i) {
+    const auto& view = a.statistics.views[i];
+    EXPECT_EQ(view.view_id, scene.views[i].view_id);
+    EXPECT_EQ(view.initial_top_k, (i ? 3 : 2));
+    EXPECT_EQ(view.source_count, view.initial_top_k);
+    EXPECT_EQ(a.maps[i].depth, b.maps[i].depth);
+    EXPECT_EQ(a.maps[i].cost, b.maps[i].cost);
+  }
+}
+TEST(Gpu, RepeatAndCompare) {
+  Reconstructor r;
+  Options o;
+  o.gpu_streams = 1;
+  o.cpu_threads = 1;
+  o.min_scale_size = 80;
+  auto scene = Synthetic();
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  Result ref;
+  auto status = r.Reconstruct(scene, ref);
+  ASSERT_TRUE(bool(status)) << status.message;
+  ASSERT_EQ(ref.maps.size(), 4u);
+  EXPECT_GT(ref.statistics.valid_pixels, 0u);
+  o.gpu_streams = 3;
+  o.cpu_threads = 4;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  for (int k = 0; k < 10; k++) {
+    Result test;
+    ASSERT_TRUE(bool(r.Reconstruct(scene, test)));
+    ASSERT_EQ(ref.points.size(), test.points.size());
+    for (size_t i = 0; i < ref.maps.size(); ++i) {
+      ASSERT_EQ(ref.maps[i].depth, test.maps[i].depth);
+      ASSERT_EQ(ref.maps[i].normal, test.maps[i].normal);
+      ASSERT_EQ(ref.maps[i].cost, test.maps[i].cost);
+    }
+  }
+}
+TEST(Gpu, BudgetAndCancellation) {
+  Reconstructor r;
+  Options o;
+  o.gpu_memory_budget_mb = 1;
+  Result result;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  EXPECT_EQ(Error::kResource, r.Reconstruct(Synthetic(), result).code);
+  struct Abort : Count {
+    Reconstructor* engine;
+    Status OnDepth(const DepthMap&) override {
+      engine->Cancel();
+      return {};
+    }
+  } sink;
+  sink.engine = &r;
+  ASSERT_TRUE(bool(r.Initialize({})));
+  Statistics stats;
+  EXPECT_EQ(Error::kCancelled, r.Reconstruct(Synthetic(), sink, stats).code);
+}
+#endif
+}  // namespace
+}  // namespace acmmp
+#ifdef ACMMP_HAS_CUDA
+namespace acmmp {
+TEST(Gpu, TexturelessIsNotAValidMeasurement) {
+  auto scene = Synthetic();
+  std::vector<uint8_t> blank(129 * 97, 30);
+  for (auto& view : scene.views) view.image.data = blank.data();
+  Options o;
+  o.cpu_threads = 2;
+  o.gpu_streams = 2;
+  Reconstructor r;
+  Result res;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  auto status = r.Reconstruct(scene, res);
+  ASSERT_TRUE(bool(status)) << status.message;
+  EXPECT_TRUE(res.points.empty());
+  EXPECT_EQ(res.statistics.valid_pixels, 0u);
+}
+}  // namespace acmmp
+#endif
+
+namespace acmmp {
+namespace {
+TEST(Scene, SourceCountLimit) {
+  auto v = Synthetic().views.front();
+  Scene s;
+  for (uint32_t i = 0; i < 33; ++i) {
+    v.view_id = 2 * i;
+    v.source_view_ids.clear();
+    for (uint32_t j = 0; j < 33; ++j)
+      if (j != i) v.source_view_ids.push_back(2 * j);
+    s.views.push_back(v);
+  }
+  auto refs = detail::ValidateScene(s, {});
+  ASSERT_EQ(refs[0].size(), 32u);
+  EXPECT_EQ(refs[32][31], 31);
+}
+TEST(Fusion, PerPixelCandidateReset) {
+  // Earlier matches cannot turn an unmatched pixel in another view into an occupied one.
+  detail::Frame frame;
+  frame.lens = detail::ToLens(Synthetic().views.front().camera);
+  frame.lens.width = 2;
+  frame.lens.height = 1;
+  frame.gray = cv::Mat::zeros(1, 2, CV_32F);
+  frame.color = cv::Mat::zeros(1, 2, CV_8UC3);
+  std::vector<detail::Frame> frames(4, frame);
+  Statistics stats;
+  detail::DepthMapStore store(frames, "", stats);
+  for (auto& m : store.data) {
+    m.depth.setTo(1);
+    m.packed.setTo(cv::Scalar(0, 0, -1, 1));
+  }
+  store.data[2].depth.at<float>(0, 0) = 0;
+  store.data[3].depth.at<float>(0, 0) = 0;
+  // A single match on column zero cannot be reused on column one.
+  store.data[1].depth.at<float>(0, 1) = 0;
+  Count result;
+  detail::ThreadPool workers(2);
+  std::atomic<bool> stop{false};
+  detail::FuseDepthMaps(frames, store.data, detail::ValidateScene(Synthetic(), {}), {}, workers,
+                        result, stats, stop);
+  ASSERT_EQ(result.points.size(), 1u);
+}
+#ifdef ACMMP_HAS_CUDA
+TEST(Gpu, MoreThanEightSourcesAndNoPrior) {
+  auto v = Synthetic().views.front();
+  Scene s;
+  for (uint32_t i = 0; i < 10; ++i) {
+    v.view_id = i;
+    v.camera.T_cw[3] = .01 * i;
+    v.source_view_ids.clear();
+    for (uint32_t j = 0; j < 10; ++j)
+      if (j != i) v.source_view_ids.push_back(j);
+    s.views.push_back(v);
+  }
+  Options o;
+  o.max_image_size = 63;
+  o.planar_prior = false;
+  o.geometric_iterations = 0;
+  o.gpu_streams = 2;
+  Reconstructor r;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  Result result;
+  auto status = r.Reconstruct(s, result);
+  ASSERT_TRUE(bool(status)) << status.message;
+  EXPECT_EQ(result.statistics.problems, 10u);
+  EXPECT_EQ(result.maps.size(), 10u);
+}
+TEST(Gpu, MixedDimensionsSinkFailureAndReuse) {
+  auto scene = Synthetic();
+  scene.views.front().camera.width = scene.views.front().image.width = 97;
+  Options o;
+  o.gpu_streams = 2;
+  o.cpu_threads = 3;
+  o.min_scale_size = 90;
+  struct Fail : Count {
+    Status OnDepth(const DepthMap& map) override {
+      return {Error::kIo, "consumer refused data", "test", map.view_id};
+    }
+  } sink;
+  Reconstructor r;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  Statistics stats;
+  auto status = r.Reconstruct(scene, sink, stats);
+  EXPECT_EQ(status.code, Error::kIo);
+  EXPECT_EQ(status.view_id, 23);
+  Result result;
+  status = r.Reconstruct(scene, result);
+  ASSERT_TRUE(bool(status)) << status.message;
+  EXPECT_EQ(result.maps[0].depth.size(), 97u * 97u);
+}
+#endif
+}  // namespace
+}  // namespace acmmp
+
+#ifdef ACMMP_HAS_CUDA
+namespace acmmp {
+TEST(Gpu, RearFacingSourcesCannotMatchMirroredPictures) {
+  constexpr int width = 95, height = 63;
+  std::vector<std::vector<uint8_t>> pixels(3, std::vector<uint8_t>(width * height));
+  Scene scene;
+  for (unsigned i = 0; i < 3; ++i) {
+    // Identical optical centers. A 180 degree yaw makes every point behind the
+    // reference project to the vertically mirrored pixel in the other images.
+    const double direction = i ? -1. : 1.;
+    View view;
+    view.view_id = i;
+    for (int y = 0; y < height; ++y)
+      for (int x = 0; x < width; ++x)
+        pixels[i][y * width + x] = uint8_t((x * 17 + (i ? height - 1 - y : y) * 11 + x * x) % 256);
+    view.image = {pixels[i].data(), width, height, width, PixelFormat::kGray8};
+    view.camera = {width,
+                   height,
+                   {80, 0, 47, 0, 80, 31, 0, 0, 1},
+                   {direction, 0, 0, 0, 0, 1, 0, 0, 0, 0, direction, 0, 0, 0, 0, 1},
+                   .5,
+                   4};
+    for (unsigned j = 0; j < 3; ++j)
+      if (i != j) view.source_view_ids.push_back(j);
+    scene.views.push_back(view);
+  }
+  Reconstructor r;
+  Options o;
+  o.planar_prior = false;
+  o.geometric_iterations = 0;
+  o.gpu_streams = 1;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  Result res;
+  const auto status = r.Reconstruct(scene, res);
+  ASSERT_TRUE(bool(status)) << status.message;
+  ASSERT_EQ(res.statistics.views.size(), 3u);
+  EXPECT_EQ(res.statistics.views[0].valid_pixels, 0u);
+  EXPECT_GT(res.statistics.views[1].valid_pixels, 0u);
+}
+}  // namespace acmmp
+#endif

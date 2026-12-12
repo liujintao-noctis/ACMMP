@@ -1,82 +1,63 @@
-# -----------------------------------------------------
-# 1. 设置最低版本（消除警告）
-# -----------------------------------------------------
-cmake_minimum_required (VERSION 3.10) # 更新到 3.10+ 以消除兼容性警告
+cmake_minimum_required(VERSION 3.18)
+project(ACMMP VERSION 2.1.0 LANGUAGES CXX)
 
-project (ACMMP CXX CUDA) # 明确指出项目使用 C++ 和 CUDA
-
-# -----------------------------------------------------
-# 2. C++ 标准升级到 C++17
-# -----------------------------------------------------
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED True)
-set(CMAKE_CXX_EXTENSIONS OFF) # 禁用 GNU 扩展，保持标准合规性
-
-# -----------------------------------------------------
-# 3. 依赖项配置 (CUDA & OpenCV)
-# -----------------------------------------------------
-# 注意：vcpkg 应该通过 -DCMAKE_TOOLCHAIN_FILE 传入，而不是在这里硬编码路径。
-# 如果没有使用 vcpkg，请根据需要取消注释以下 CUDA 路径设置。
-# set(CUDA_TOOLKIT_ROOT_DIR "/usr/local/cuda-11.8")
-
-find_package(CUDA 6.0 REQUIRED)
-find_package(CUDAToolkit REQUIRED)
-find_package(OpenMP)
-find_package(OpenCV REQUIRED)
-
-# 确保项目能够找到头文件
-include_directories(${OpenCV_INCLUDE_DIRS} .)
-
-# -----------------------------------------------------
-# 4. CUDA 优化配置 (针对 GTX 1050)
-# -----------------------------------------------------
-# GTX 1050 是 Pascal 架构，计算能力 (compute capability) 是 6.1。
-# 使用 arch=compute_61,code=sm_61 进行精确优化，并保留 sm_60 作为兼容目标。
-# 移除冗余的 -std=c++11 (已被 CMAKE_CXX_STANDARD 替代)
-string(APPEND CMAKE_CUDA_FLAGS " -O3 --use_fast_math --maxrregcount=128 --ptxas-options=-v --compiler-options=-Wall -gencode=arch=compute_61,code=sm_61 -gencode=arch=compute_60,code=sm_60 -std=c++17")
-set(CMAKE_CUDA_STANDARD 17)
-set(CMAKE_CUDA_STANDARD_REQUIRED True)
-set(CMAKE_CUDA_ARCHITECTURES 60 61)
-
-# -----------------------------------------------------
-# 5. C++ 编译标志优化
-# -----------------------------------------------------
-if(CMAKE_COMPILER_IS_GNUCXX)
-    add_definitions(-pthread)
-    add_definitions(-Wall)
-    add_definitions(-Wextra)
-    add_definitions(-pedantic)
-    add_definitions(-Wno-unused-function)
-    add_definitions(-Wno-switch)
-    
-    # 优化 Release 编译选项：使用 -O3, -march=native (针对当前 CPU 架构优化)
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -ffast-math -march=native")
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+option(ACMMP_ENABLE_CUDA "Build CUDA reconstruction" ON)
+option(ACMMP_BUILD_TESTS "Build unit tests" OFF)
+option(ACMMP_BUILD_EXAMPLES "Build SDK examples" OFF)
+option(ACMMP_BUILD_TOOLS "Build command line tools" ON)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
+find_package(Threads REQUIRED)
+add_library(acmmp SHARED
+  src/core/scene.cc src/core/planar_prior.cc
+  src/core/view_selection.cc src/core/depth_fusion.cc
+  src/runtime/scheduler.cc src/runtime/level_plan.cc src/io/diagnostics.cc)
+add_library(ACMMP::acmmp ALIAS acmmp)
+add_subdirectory(src/sdk)
+target_compile_features(acmmp PUBLIC cxx_std_17)
+target_include_directories(acmmp PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}> PRIVATE src)
+target_include_directories(acmmp SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(acmmp PRIVATE ${OpenCV_LIBS} Threads::Threads)
+target_compile_options(acmmp PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
+set_target_properties(acmmp PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 2)
+if(ACMMP_ENABLE_CUDA)
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  target_sources(acmmp PRIVATE src/patchmatch/patch_match.cu)
+  set_target_properties(acmmp PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+  target_compile_options(acmmp PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-Xptxas=-v>)
+  target_link_libraries(acmmp PRIVATE CUDA::cudart)
+else()
+  target_sources(acmmp PRIVATE src/cuda/unavailable.cc)
+endif()
+if(ACMMP_BUILD_TOOLS OR ACMMP_BUILD_EXAMPLES OR ACMMP_BUILD_TESTS)
+  add_library(acmmp_scene_io STATIC src/io/scene_io.cc)
+  target_include_directories(acmmp_scene_io PUBLIC src ${OpenCV_INCLUDE_DIRS})
+  target_link_libraries(acmmp_scene_io PUBLIC acmmp ${OpenCV_LIBS} Threads::Threads)
+endif()
+if(ACMMP_BUILD_TOOLS)
+  # Compile each entry once. Old executable names remain usable by existing scripts.
+  function(acmmp_add_cli name legacy_name)
+    add_library(${name}_main OBJECT apps/${name}.cc)
+    target_link_libraries(${name}_main PRIVATE acmmp_scene_io)
+    foreach(tool IN ITEMS ${name} ${legacy_name})
+      add_executable(${tool} $<TARGET_OBJECTS:${name}_main>)
+      target_link_libraries(${tool} PRIVATE acmmp_scene_io)
+      set_target_properties(${tool} PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    endforeach()
+  endfunction()
+  acmmp_add_cli(acmmp_reconstruct ACMMP)
+  acmmp_add_cli(acmmp_replay_fusion acmmp_refuse)
+  acmmp_add_cli(acmmp_select_views acmmp_select)
 endif()
 
-
-# -----------------------------------------------------
-# 启用 CUDA 作为语言
-enable_language(CUDA)
-
-# Specify target & source files to compile it from
-add_executable(
-    ACMMP
-    main.h
-    ACMMP.h
-    ACMMP.cpp
-    ACMMP.cu
-    main.cpp
-)
-
-# 设置源文件的语言属性
-set_source_files_properties(ACMMP.cu PROPERTIES LANGUAGE CUDA)
-
-# Specify target & libraries to link it with
-target_link_libraries(ACMMP PRIVATE 
-    ${OpenCV_LIBS}
-    CUDA::cudart
-)
-
-if(OPENMP_FOUND)
-    target_link_libraries(ACMMP PRIVATE OpenMP::OpenMP_CXX)
+if(ACMMP_BUILD_EXAMPLES)
+  add_subdirectory(examples)
 endif()
+if(ACMMP_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
+add_subdirectory(sdk)

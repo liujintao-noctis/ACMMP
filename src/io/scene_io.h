@@ -1,0 +1,33 @@
+#pragma once
+#include <filesystem>
+#include <fstream>
+#include <opencv2/core.hpp>
+
+#include "acmmp/acmmp.h"
+namespace acmmp::io {
+namespace fs = std::filesystem;
+struct SceneInput {
+  Scene scene;
+  std::vector<cv::Mat> pixels;
+};
+struct OutputOptions {
+  bool save_depth = true, save_normal = true, save_cost = false, save_point_cloud = true;
+};
+void LoadReconstructionConfig(const fs::path&, Options&, OutputOptions&);
+Scene ReadViewPairs(const fs::path&);
+SceneInput LoadScene(const fs::path&, int threads);
+class ReconstructionWriter : public ResultSink {
+ public:
+  ReconstructionWriter(fs::path out, OutputOptions flags);
+  Status OnDepth(const DepthMap&) override;
+  Status OnPoints(const Point*, size_t) override;
+  void Finish(const Statistics&);
+
+ private:
+  fs::path dir_;
+  OutputOptions flags_;
+  std::ofstream ply_, index_;
+  std::streampos count_pos_{};
+  size_t count_ = 0;
+};
+}  // namespace acmmp::io

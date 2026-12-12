@@ -1,0 +1,7 @@
+/build*/
+/install*/
+__pycache__/
+*.pyc
+/.cache/
+/sdk/linux-*/
+/sdk/*.tar.gz

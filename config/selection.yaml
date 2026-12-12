@@ -1,0 +1,39 @@
+%YAML:1.0
+---
+runtime:
+  cpu_threads: 0
+  gpu_streams: 0
+  gpu_memory_budget_mb: 0
+  gpu_memory_reserve_mb: 3072
+frame_selection:
+  mode: auto
+  max_reference_views: 0
+  target_supported_track_ratio: 0.90
+  min_valid_points: 80
+  max_reprojection_error_px: 2.0
+  grid_cols: 8
+  grid_rows: 6
+  min_occupied_cells: 8
+view_matching:
+  max_source_views: 8
+  min_source_views: 2
+  min_shared_points: 20
+  min_shared_cells: 4
+  min_pair_score: 20.0
+  min_triangulation_angle_p75_deg: 1.0
+  preferred_angle_min_deg: 5.0
+  preferred_angle_max_deg: 18.0
+  max_weighted_angle_deg: 45.0
+  scoring_mode: valid_shared_points
+  complementary_selection: true
+  first_support_weight: 1.0
+  second_support_weight: 1.5
+  redundant_support_weight: 0.1
+  coverage_gain_weight: 0.5
+  use_timestamp: false
+reconstruction:
+  top_k: 0
+fusion:
+  min_consistent_views: 2
+  max_reprojection_error_px: 2.0
+  max_relative_depth_error: 0.01

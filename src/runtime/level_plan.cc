@@ -1,0 +1,56 @@
+#include "runtime/level_plan.h"
+
+#include <algorithm>
+
+namespace acmmp::detail {
+LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel, int width,
+                    int height, int sources, int count, size_t total_pixels,
+                    size_t max_input_pixels, int hardware_threads, size_t previous_resident_bytes) {
+  constexpr size_t MiB = 1024 * 1024;
+  constexpr size_t margin = 32 * MiB;
+  LevelPlan p;
+  const size_t pixels = size_t(width) * height;
+  const size_t reserve = size_t(o.gpu_memory_reserve_mb) * MiB;
+  p.available = free_bytes > reserve ? free_bytes - reserve : 0;
+  if (o.gpu_memory_budget_mb)
+    p.available = std::min(p.available, size_t(o.gpu_memory_budget_mb) * MiB);
+  p.workspace = pixels * bytes_per_pixel + 2 * MiB;
+  p.texture = size_t((width + 127) / 128) * 512 * ((height + 31) / 32) * 32 + 65536;
+  // Budget disjoint reference/source textures and both depth generations conservatively.
+  const size_t streams_bytes = p.workspace + 2 * (sources + 1) * p.texture;
+  if (p.available < margin + streams_bytes)
+    throw Status{Error::kResource, "one GPU workspace exceeds memory budget", "allocate"};
+  const int cpu_limit = std::min(count, std::max(1, hardware_threads));
+  const int workers = o.cpu_threads ? std::min(o.cpu_threads, cpu_limit) : cpu_limit;
+  const int request = o.gpu_streams ? o.gpu_streams : std::max(1, workers / 2);
+  const int max_streams =
+      int(std::min<size_t>(std::min(count, request), (p.available - margin) / streams_bytes));
+  const size_t host_budget = size_t(o.host_memory_budget_mb) * MiB;
+  // Try every feasible in-memory plan before considering disk-backed depth.
+  for (bool spill : {false, true}) {
+    if (spill && o.scratch_directory.empty()) break;
+    for (int streams = max_streams; streams >= 1; --streams) {
+      int max_threads = o.cpu_threads ? workers : std::min(workers, 2 * streams);
+      for (int threads = max_threads; threads > 0; --threads) {
+        const size_t prepare = size_t(threads) * max_input_pixels * 8;
+        const size_t working = pixels * (size_t(20) * (threads + streams) +
+                                         streams * (10 + 2 * (sources + 1)) * 4 + 24);
+        const size_t buffers = total_pixels * 8 + std::max(prepare, working);
+        // The first fine pass still reads the preceding level. Mapping only the
+        // new generation cannot free a coarse store already resident in RAM.
+        const size_t memory = buffers + (spill ? previous_resident_bytes : total_pixels * 48);
+        if (memory > host_budget) continue;
+        p.threads = threads;
+        p.streams = streams;
+        p.spill = spill;
+        p.host_bytes = memory;
+        p.texture_limit =
+            std::min(size_t(count) * 3, (p.available - margin - streams * p.workspace) / p.texture);
+        return p;
+      }
+    }
+  }
+  throw Status{Error::kResource, "host budget insufficient for level; check scratch_directory",
+               "prepare"};
+}
+}  // namespace acmmp::detail

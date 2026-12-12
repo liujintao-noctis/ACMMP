@@ -1,0 +1,20 @@
+find_package(GTest CONFIG REQUIRED)
+add_executable(acmmp_tests reconstruction_test.cc level_plan_test.cc view_selection_test.cc config_reader_test.cc)
+target_link_libraries(acmmp_tests PRIVATE GTest::gtest_main acmmp_scene_io)
+if(ACMMP_ENABLE_CUDA)
+  target_compile_definitions(acmmp_tests PRIVATE ACMMP_HAS_CUDA)
+endif()
+include(GoogleTest)
+gtest_discover_tests(acmmp_tests)
+
+if(ACMMP_BUILD_TOOLS)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import cv2, numpy"
+                    RESULT_VARIABLE have_python_modules ERROR_QUIET)
+    if(have_python_modules EQUAL 0)
+      add_test(NAME Tools.EvaluateReconstruction
+               COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/evaluate_reconstruction_test.py")
+    endif()
+  endif()
+endif()

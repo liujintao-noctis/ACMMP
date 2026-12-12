@@ -1,0 +1,150 @@
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <set>
+#include <unordered_map>
+
+#include "core/reconstruction_internal.h"
+namespace acmmp::detail {
+void ValidateOptions(const Options& o) {
+  if (o.device_id < 0 || o.cpu_threads < 0 || o.gpu_streams < 0 || o.gpu_memory_budget_mb < 0 ||
+      o.gpu_memory_reserve_mb < 0 || o.host_memory_budget_mb <= 0 || o.max_image_size > 65535 ||
+      o.max_image_size < 2 || o.min_scale_size < 2 || o.patch_size < 3 || o.patch_size % 2 == 0 ||
+      o.patch_size > 255 || o.radius_increment < 1 || o.radius_increment >= o.patch_size ||
+      !(o.sigma_spatial > 0 && o.sigma_color > 0 &&
+        std::isfinite(o.sigma_color + o.sigma_spatial)) ||
+      o.top_k < 0 || o.top_k > 32 || o.patchmatch_iterations < 1 ||
+      o.patchmatch_iterations > 1000 || o.geometric_iterations < 0 ||
+      o.geometric_iterations > 1000 || o.min_consistent_views < 1 || o.min_consistent_views > 32 ||
+      !(o.max_reprojection_error_px > 0 && o.max_relative_depth_error > 0 &&
+        std::isfinite(o.max_reprojection_error_px + o.max_relative_depth_error)))
+    throw Status{Error::kInvalidArgument, "invalid runtime or matching parameters", "initialize"};
+}
+void ValidateCameraAndImage(const Camera& c, const ImageView& im, uint32_t view_id,
+                            bool derive_depth) {
+  auto fail = [&](const char* msg) {
+    throw Status{Error::kInvalidArgument, msg, "validate", view_id};
+  };
+  int channels = im.format == PixelFormat::kGray8
+                     ? 1
+                     : (im.format == PixelFormat::kRgb8 || im.format == PixelFormat::kBgr8 ? 3 : 0);
+  if (!im.data || !channels || im.width != c.width || im.height != c.height || !c.width ||
+      !c.height || uint64_t(c.width) * c.height > INT32_MAX / 4 ||
+      im.stride < uint64_t(c.width) * channels)
+    fail("invalid image buffer or dimensions");
+  const auto& k = c.intrinsic;
+  for (auto x : k)
+    if (!std::isfinite(float(x))) fail("invalid K");
+  if (!(k[0] > 0 && k[4] > 0 && k[1] == 0 && k[3] == 0 && k[6] == 0 && k[7] == 0 && k[8] == 1 &&
+        ((derive_depth && c.depth_min == 0 && c.depth_max == 0) ||
+         (float(c.depth_min) > 0 && float(c.depth_max) > float(c.depth_min) &&
+          std::isfinite(float(c.depth_max))))))
+    fail("invalid pinhole or depth interval");
+  const auto& t = c.T_cw;
+  for (auto x : t)
+    if (!std::isfinite(float(x))) fail("non-finite T_cw");
+  cv::Matx33d r(t[0], t[1], t[2], t[4], t[5], t[6], t[8], t[9], t[10]);
+  if (cv::norm(r * r.t() - cv::Matx33d::eye()) > 1e-4 || cv::determinant(r) < 0 || t[12] != 0 ||
+      t[13] != 0 || t[14] != 0 || t[15] != 1)
+    fail("invalid rigid T_cw");
+}
+Neighbors ValidateScene(const Scene& scene, const Options& options) {
+  std::unordered_map<uint32_t, int> ids;
+  if (scene.views.empty()) throw Status{Error::kInvalidArgument, "empty scene", "validate"};
+  for (const auto& v : scene.views) {
+    auto fail = [&](const char* msg) {
+      throw Status{Error::kInvalidArgument, msg, "validate", v.view_id};
+    };
+    if (!ids.emplace(v.view_id, ids.size()).second) fail("duplicate ID");
+    ValidateCameraAndImage(v.camera, v.image, v.view_id);
+    if (v.source_view_ids.size() > 32 ||
+        int(v.source_view_ids.size()) < options.min_consistent_views)
+      fail("source count outside fusion minimum or kernel limit");
+  }
+  Neighbors refs;
+  for (auto& v : scene.views) {
+    auto& src = refs.emplace_back();
+    std::set<uint32_t> seen;
+    for (auto id : v.source_view_ids) {
+      if (id == v.view_id || !seen.insert(id).second || !ids.count(id))
+        throw Status{Error::kInvalidArgument, "self, duplicate or missing neighbor", "validate",
+                     v.view_id};
+      src.push_back(ids.at(id));
+    }
+  }
+  return refs;
+}
+
+PassDependencies::PassDependencies(const Neighbors& refs, bool ordered)
+    : pending(refs.size()), next(refs.size()) {
+  if (ordered)
+    for (int i = 0; i < int(refs.size()); i++)
+      for (auto j : refs[i])
+        if (j < i) {
+          pending[i]++;
+          next[j].push_back(i);
+        }
+}
+
+Camera ScaleCamera(Camera c, int edge) {
+  const double s = std::min(1., double(edge) / std::max(c.width, c.height));
+  auto resize = [&](uint32_t& n, int f, int center) {
+    int out = std::max(1, int(std::round(n * s)));
+    double ratio = double(out) / n;
+    c.intrinsic[f] *= ratio;
+    c.intrinsic[center] = (c.intrinsic[center] + .5) * ratio - .5;
+    n = out;
+  };
+  resize(c.width, 0, 2);
+  resize(c.height, 4, 5);
+  return c;
+}
+Lens ToLens(const Camera& c) {
+  Lens l{};
+  std::copy(c.intrinsic.begin(), c.intrinsic.end(), l.K);
+  for (int j = 0; j < 3; ++j) {
+    std::copy_n(&c.T_cw[j * 4], 3, l.R + j * 3);
+    l.t[j] = c.T_cw[j * 4 + 3];
+  }
+  l.width = c.width;
+  l.height = c.height;
+  l.depth_min = c.depth_min;
+  l.depth_max = c.depth_max;
+  return l;
+}
+
+// A generation owns its backing until every consumer of its last view is done.
+DepthMapStore::DepthMapStore(const std::vector<Frame>& frames, const std::string& scratch,
+                             Statistics& stats) {
+  size_t bytes = 0;
+  for (auto& v : frames) bytes += 24 * v.gray.total();
+  if (scratch.empty()) {
+    resident_bytes = bytes;
+    backing = std::shared_ptr<void>(cv::fastMalloc(bytes), cv::fastFree);
+  } else {
+    std::string path = scratch + "/acmmp-XXXXXX";
+    int fd = mkstemp(path.data());
+    if (fd < 0) throw Status{Error::kIo, "cannot create spill file", "store"};
+    unlink(path.c_str());
+    void* ptr = MAP_FAILED;
+    if (posix_fallocate(fd, 0, bytes) == 0)
+      ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (ptr == MAP_FAILED) throw Status{Error::kResource, "depth store allocation failed", "store"};
+    stats.scratch_bytes += bytes;
+    backing = std::shared_ptr<void>(ptr, [bytes](void* p) { munmap(p, bytes); });
+  }
+  float* p = static_cast<float*>(backing.get());
+  for (auto& v : frames) {
+    auto n = v.gray.total();
+    auto s = v.gray.size();
+    data.push_back(
+        {cv::Mat(s, CV_32FC4, p), cv::Mat(s, CV_32F, p + 4 * n), cv::Mat(s, CV_32F, p + 5 * n)});
+    p += 6 * n;
+  }
+}
+}  // namespace acmmp::detail
