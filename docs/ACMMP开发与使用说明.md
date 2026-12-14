@@ -63,7 +63,7 @@ python3 tools/prepare_nova.py /data/nova/head006 /data/mvs_head006 --count 48 --
 ./install/bin/acmmp_reconstruct --input /data/mvs_input \
   --output /data/3DMVS/results/run_01 \
   --config config/acmmp_config.yaml --cpu-threads 4 --gpu-streams 2 \
-  --max-size 1000 --gpu-memory-mb 4096 --save-cost 1
+  --gpu-memory-mb 4096 --save-cost 1
 ```
 
 旧入口 ./install/bin/ACMMP /data/mvs_input 默认输出到输入目录的 ACMMP 子目录，已存在则报错。新版 CLI 先读配置，再覆盖命令行显式参数。输出目录须不存在。失败时可能留下部分诊断数据，自动化应检查返回值和 stats.json。
@@ -89,18 +89,24 @@ if (status) status = engine.Reconstruct(scene, result);
 - cpu_threads 和 gpu_streams 为正数时指定并发上限。两者为 0 时优先读取匹配的离线调优配置。没有匹配的配置时，在每个金字塔层级重新测量剩余显存，结合 CPU 亲和集合、参考图数、当前层尺寸、最大源图数和主机内存预算确定线程与流的数量。
 - gpu_memory_budget_mb 是本任务的显存上限，值为 0 时使用当前空闲显存扣除预留后的余额。gpu_memory_reserve_mb 用于给其他程序保留可用显存。真实整卡用量还包含驱动、上下文及其他用户进程。显存充足也不代表 GPU 算力空闲。
 - host_memory_budget_mb 用于估算内部缓存及并发工作区，不能限制进程总 RSS。输入、完整 Result、系统文件缓存和第三方临时缓冲会另占内存。工作区无法容纳时返回资源错误。两代深度缓存不足时，指定 scratch_directory 允许使用自动释放的临时映射文件。CLI 使用输出目录作为临时目录。
-- min_scale_size 表示最粗尺度的长边上限。max_image_size 默认 1000。默认两次 PatchMatch 迭代、两轮几何一致性、启用平面先验。融合默认至少 2 张源图通过重投影小于 2 像素、相对深度误差小于 1% 的联合检查。
+- 默认两次 PatchMatch 迭代、两轮几何一致性、启用平面先验。融合默认至少 2 张源图通过重投影小于 2 像素、相对深度误差小于 1% 的联合检查。
+
+### 输出分辨率与层数
+
+从 2.1.1 开始，`Options::max_image_size` 与 YAML 中的 `reconstruction.max_image_size` 默认为 0，保留每张输入图的宽高和内参。命令行 `--max-size 0` 也可覆盖旧配置中的正数。2 至 65535 的整数指定最长边上限，小图不会被放大。
+
+每张图从最终长边开始，按整数除以 2 生成各层长边。长边不超过 `min_scale_size`（默认 200）或已缩小 3 次时停止。金字塔包含最终层，总共最多 4 层。各层由输入图直接缩放，按实际宽高比重算像素中心及焦距。混合尺寸时按场景最大层数调度，较小的图达到目标尺寸后保持该尺寸。
 
 ### 离线调优
 
 ```bash
 ./install/bin/acmmp_benchmark --input /data/mvs_input --output /data/tune_01 \
-  --config config/acmmp_config.yaml --max-size 1000 --repeat 3
+  --config config/acmmp_config.yaml --repeat 3
 ./install/bin/acmmp_reconstruct --input /data/mvs_input \
   --output /data/3DMVS/results/run_02 --profile /data/tune_01/profile.json
 ```
 
-每轮单进程依次测试 CPU 和流配置。首轮预热，正式计时取中位数。输出签名不同直接中止，耗时距最快不超过 5% 时优先较少流、较少 CPU 线程。工具默认只保留各次统计与签名，--keep-trials 保留各次完整结果。硬件、分辨率或输入模式改变后建议重新调优。
+每轮单进程依次测试 CPU 和流配置。首轮预热，正式计时取中位数。输出签名不同直接中止，耗时距最快不超过 5% 时优先较少流、较少 CPU 线程。工具默认只保留各次统计与签名，--keep-trials 保留各次完整结果。未传 `--max-size` 时沿用重建配置。调优文件的 `edge` 为最终层实际最大长边。硬件、分辨率或输入模式改变后建议重新调优。
 
 ## 6. 输出与评价
 

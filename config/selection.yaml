@@ -32,6 +32,7 @@ view_matching:
   coverage_gain_weight: 0.5
   use_timestamp: false
 reconstruction:
+  max_image_size: 0
   top_k: 0
 fusion:
   min_consistent_views: 2

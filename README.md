@@ -2,6 +2,8 @@
 
 Linux C++17 / CUDA 多视图稠密重建库。输入是已去畸变的针孔影像、逐帧位姿、深度范围和共视邻图。输出是深度、法线、匹配代价和带颜色及法线的世界坐标点云。
 
+默认保留每张输入图的原始尺寸，金字塔最多 4 层，包含原图层。需要限制资源时，可用 `--max-size 1000` 或 `reconstruction.max_image_size: 1000` 把长边限制为 1000 像素。值为 0 时按原图处理。大图请先核对主机内存与 GPU 预算。
+
 ## SDK 目录
 
 - [公开接口](include/acmmp/acmmp.h)和[视图选择](include/acmmp/view_selection.h)对外提供内存 API，[src/sdk/](src/sdk/) 实现 SDK 入口和错误转换。
@@ -19,7 +21,7 @@ install/bin/acmmp_reconstruct --input /path/to/selected --output /path/to/dense 
   --config install/share/acmmp/config/selection.yaml
 ```
 
-旧版目录输入和内存接口仍可使用。2.0 扩展了公开结构，使用新版动态库时需以配套头文件重新编译。详见[选帧和融合说明](docs/ACMMP开发与使用说明.md#自动选帧和融合回放)及[稀疏输入示例](examples/select_from_memory.cc)。
+旧版目录输入和内存接口仍可使用。2.1.1 客户端在原接口上可继续使用。详见[选帧和融合说明](docs/ACMMP开发与使用说明.md#自动选帧和融合回放)及[稀疏输入示例](examples/select_from_memory.cc)。
 
 ## 快速开始
 

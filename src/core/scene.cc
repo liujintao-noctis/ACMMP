@@ -13,8 +13,9 @@ namespace acmmp::detail {
 void ValidateOptions(const Options& o) {
   if (o.device_id < 0 || o.cpu_threads < 0 || o.gpu_streams < 0 || o.gpu_memory_budget_mb < 0 ||
       o.gpu_memory_reserve_mb < 0 || o.host_memory_budget_mb <= 0 || o.max_image_size > 65535 ||
-      o.max_image_size < 2 || o.min_scale_size < 2 || o.patch_size < 3 || o.patch_size % 2 == 0 ||
-      o.patch_size > 255 || o.radius_increment < 1 || o.radius_increment >= o.patch_size ||
+      o.max_image_size < 0 || o.max_image_size == 1 || o.min_scale_size < 2 || o.patch_size < 3 ||
+      o.patch_size % 2 == 0 || o.patch_size > 255 || o.radius_increment < 1 ||
+      o.radius_increment >= o.patch_size ||
       !(o.sigma_spatial > 0 && o.sigma_color > 0 &&
         std::isfinite(o.sigma_color + o.sigma_spatial)) ||
       o.top_k < 0 || o.top_k > 32 || o.patchmatch_iterations < 1 ||
@@ -91,7 +92,9 @@ PassDependencies::PassDependencies(const Neighbors& refs, bool ordered)
 }
 
 Camera ScaleCamera(Camera c, int edge) {
-  const double s = std::min(1., double(edge) / std::max(c.width, c.height));
+  const auto native_edge = std::max(c.width, c.height);
+  if (edge == 0 || edge >= int(native_edge)) return c;
+  const double s = double(edge) / native_edge;
   auto resize = [&](uint32_t& n, int f, int center) {
     int out = std::max(1, int(std::round(n * s)));
     double ratio = double(out) / n;

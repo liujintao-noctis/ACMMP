@@ -10,7 +10,9 @@ int main(int argc, char** argv) {
     if (argc == 1 || std::string(argv[1]) == "--help") {
       std::cout << "acmmp_reconstruct --input DIR --output NEW_DIR [--config YAML] [--cpu-threads "
                    "N] [--gpu-streams N] [--gpu-memory-mb N] [--profile FILE] [--max-size N] "
-                   "[--device N] [--save-cost 1]\nACMMP DIR\n";
+                   "[--device N] [--save-cost 1]\nACMMP DIR\n"
+                   "--max-size 0 preserves input resolution (default). Use 2..65535 to cap "
+                   "the long edge. At most four pyramid levels.\n";
       return argc == 1 ? 1 : 0;
     }
     std::map<std::string, std::string> args;

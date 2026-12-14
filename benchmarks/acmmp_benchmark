@@ -49,13 +49,19 @@ def tune(args):
             name = f'trial_{rep}_{cpu}x{streams}'
             out = args.output / name
             cmd = [args.binary, '--input', args.input, '--output', out, '--save-cost', '1',
-                   '--cpu-threads', str(cpu), '--gpu-streams', str(streams), '--max-size', str(args.max_size)]
+                   '--cpu-threads', str(cpu), '--gpu-streams', str(streams)]
+            if args.max_size is not None:
+                cmd.extend(['--max-size', str(args.max_size)])
             if args.config:
                 cmd.extend(['--config', args.config])
             start = time.monotonic()
             subprocess.run(cmd, check=True)
             wall = time.monotonic()-start
             stats = json.loads((out/'stats.json').read_text())
+            if rep == -1:
+                with (out/'levels.csv').open() as levels:
+                    final = list(csv.DictReader(levels))[-1]
+                edge = max(int(final['width']), int(final['height']))
             signature = digest(out)
             if not reference:
                 reference = signature
@@ -80,7 +86,7 @@ def tune(args):
     cpu, streams = min((k for k, t in times.items() if t <= fastest*1.05),
                        key=lambda k: (k[1], k[0]))
     profile = dict(hardware=rows[0]['hardware'], sources=sources, threads=cpu,
-                   streams=streams, edge=args.max_size, seconds=times[cpu, streams])
+                   streams=streams, edge=edge, seconds=times[cpu, streams])
     (args.output/'profile.json').write_text(json.dumps(dict(profiles=[profile]), indent=2))
     print(profile)
 
@@ -92,7 +98,7 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--repeat', type=int, default=3)
-    parser.add_argument('--max-size', type=int, default=1000)
+    parser.add_argument('--max-size', type=int, help='override YAML long-edge limit (0 = native)')
     parser.add_argument('--keep-trials', action='store_true')
     args = parser.parse_args()
     if args.repeat < 1:
