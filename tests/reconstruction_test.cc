@@ -261,6 +261,44 @@ TEST(Gpu, MixedNativeAndCappedSizes) {
     EXPECT_EQ(result.maps[1].camera.height, 97u);
   }
 }
+TEST(Gpu, ProfileMatchesActualFinalEdge) {
+  const auto scene = Synthetic();
+  Reconstructor engine;
+  Options probe;
+  probe.cpu_threads = probe.gpu_streams = 1;
+  probe.patchmatch_iterations = 1;
+  probe.geometric_iterations = 0;
+  probe.planar_prior = false;
+  ASSERT_TRUE(bool(engine.Initialize(probe)));
+  Result base;
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, base)));
+  const auto profile_path = std::filesystem::path(cv::tempfile(".json"));
+  {
+    cv::FileStorage out(profile_path.string(), cv::FileStorage::WRITE);
+    out << "profiles"
+        << "["
+        << "{"
+        << "hardware" << base.statistics.hardware << "sources" << 3 << "edge" << 127 << "threads"
+        << 1 << "streams" << 1 << "}"
+        << "]";
+  }
+  for (int max_size : {0, 1000}) {
+    Options tuned;
+    tuned.profile_path = profile_path.string();
+    tuned.max_image_size = max_size;
+    tuned.patchmatch_iterations = 1;
+    tuned.geometric_iterations = 0;
+    tuned.planar_prior = false;
+    ASSERT_TRUE(bool(engine.Initialize(tuned)));
+    Result result;
+    const auto status = engine.Reconstruct(scene, result);
+    ASSERT_TRUE(bool(status)) << status.message;
+    EXPECT_TRUE(result.statistics.tuned);
+    EXPECT_EQ(result.statistics.threads, 1);
+    EXPECT_EQ(result.statistics.streams, 1);
+  }
+  std::filesystem::remove(profile_path);
+}
 TEST(Gpu, AdaptiveUsesAllSources) {
   Reconstructor r;
   Scene scene = Synthetic();

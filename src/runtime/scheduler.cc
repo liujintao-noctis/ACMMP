@@ -62,7 +62,10 @@ void BuildFrame(const View& v, Frame& f, bool final) {
     else
       cv::cvtColor(input, color,
                    im.format == PixelFormat::kRgb8 ? cv::COLOR_RGB2BGR : cv::COLOR_GRAY2BGR);
-    cv::resize(color, f.color, target);
+    if (color.size() == target)
+      f.color = im.format == PixelFormat::kBgr8 ? color.clone() : color;
+    else
+      cv::resize(color, f.color, target);
   }
 }
 void ExtractValidDepths(Maps& map, const Lens& lens) {

@@ -29,6 +29,7 @@ def tune(args):
     args.output.mkdir(parents=True)
     rows = []
     reference = None
+    edge = None
     threads = os.cpu_count() or 1
     with (args.input / 'pair.txt').open() as f:
         tokens = iter(f.read().split())
@@ -60,7 +61,10 @@ def tune(args):
             stats = json.loads((out/'stats.json').read_text())
             if rep == -1:
                 with (out/'levels.csv').open() as levels:
-                    final = list(csv.DictReader(levels))[-1]
+                    level_rows = list(csv.DictReader(levels))
+                if not level_rows:
+                    raise RuntimeError('empty levels.csv in ' + name)
+                final = level_rows[-1]
                 edge = max(int(final['width']), int(final['height']))
             signature = digest(out)
             if not reference:
@@ -85,6 +89,8 @@ def tune(args):
     fastest = min(times.values())
     cpu, streams = min((k for k, t in times.items() if t <= fastest*1.05),
                        key=lambda k: (k[1], k[0]))
+    if edge is None:
+        raise RuntimeError('missing warmup edge measurement')
     profile = dict(hardware=rows[0]['hardware'], sources=sources, threads=cpu,
                    streams=streams, edge=edge, seconds=times[cpu, streams])
     (args.output/'profile.json').write_text(json.dumps(dict(profiles=[profile]), indent=2))
