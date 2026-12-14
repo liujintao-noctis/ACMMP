@@ -209,7 +209,8 @@ int main(int argc, char** argv) {
     ReplayFusion(ParseArguments(argc, argv));
     return 0;
   } catch (const acmmp::Status& s) {
-    std::cerr << s.stage << " view=" << s.view_id << " " << s.message << "\n";
+    std::cerr << s.stage << " view=" << s.view_id << " error=" << int(s.code) << " " << s.message
+              << "\n";
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";
   }

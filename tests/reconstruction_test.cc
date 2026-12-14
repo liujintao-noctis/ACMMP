@@ -59,6 +59,75 @@ TEST(Scene, PixelCenters) {
   EXPECT_NEAR(31, c.intrinsic[2], 1e-9);
   EXPECT_NEAR(23.5, c.intrinsic[5], 1e-9);
 }
+TEST(Pyramid, NativeResolutionAndFourLevels) {
+  auto camera = Synthetic().views.front().camera;
+  camera.width = 1024;
+  camera.height = 720;
+  camera.intrinsic = {336, 0, 511.5, 0, 336, 359.5, 0, 0, 1};
+  Options options;
+  ASSERT_EQ(options.max_image_size, 0);
+  auto plan = PlanImagePyramid(camera, options);
+  ASSERT_EQ(plan.levels, 4);
+  for (int i = 0; i < plan.levels; ++i) {
+    const auto scaled = ScaleCamera(camera, plan.EdgeAt(i));
+    EXPECT_EQ(scaled.width, 128u << i);
+    EXPECT_EQ(scaled.height, 90u << i);
+  }
+  EXPECT_EQ(ScaleCamera(camera, plan.EdgeAt(3)).intrinsic, camera.intrinsic);
+  options.max_image_size = 1000;
+  plan = PlanImagePyramid(camera, options);
+  EXPECT_EQ(plan.EdgeAt(0), 125);
+  const auto capped = ScaleCamera(camera, plan.EdgeAt(3));
+  EXPECT_EQ(capped.width, 1000u);
+  EXPECT_EQ(capped.height, 703u);
+  EXPECT_DOUBLE_EQ(capped.intrinsic[5], 351.);
+}
+TEST(Pyramid, CapsLevelsEvenWhenTheCoarsestEdgeExceedsTarget) {
+  Camera c{};
+  c.width = 2160;
+  c.height = 3840;
+  auto p = PlanImagePyramid(c, {});
+  ASSERT_EQ(p.levels, 4);
+  EXPECT_EQ(p.EdgeAt(0), 480);
+  EXPECT_EQ(p.EdgeAt(3), 3840);
+  c.width = 6223;
+  c.height = 4148;
+  p = PlanImagePyramid(c, {});
+  ASSERT_EQ(p.levels, 4);
+  EXPECT_EQ(p.EdgeAt(0), 777);
+  EXPECT_EQ(p.EdgeAt(1), 1555);
+  EXPECT_EQ(p.EdgeAt(2), 3111);
+  EXPECT_EQ(p.EdgeAt(3), 6223);
+  Options options;
+  options.max_image_size = 4000;
+  options.min_scale_size = 2;
+  p = PlanImagePyramid(c, options);
+  EXPECT_EQ(p.levels, 4);
+  EXPECT_EQ(p.EdgeAt(0), 500);
+}
+TEST(Pyramid, SmallerInputsAndOptionBounds) {
+  Options options;
+  Reconstructor engine;
+  for (int bad : {-1, 1, 65536}) {
+    options.max_image_size = bad;
+    EXPECT_EQ(engine.Initialize(options).code, Error::kInvalidArgument);
+  }
+  for (int limit : {0, 1000, 65535}) {
+    options.max_image_size = limit;
+    ASSERT_TRUE(bool(engine.Initialize(options)));
+    Camera c{};
+    c.width = 640;
+    c.height = 480;
+    const auto p = PlanImagePyramid(c, options);
+    EXPECT_EQ(p.levels, 3);
+    EXPECT_EQ(p.EdgeAt(0), 160);
+    EXPECT_EQ(p.EdgeAt(3), 640);
+    c.width = c.height = 200;
+    const auto small = PlanImagePyramid(c, options);
+    EXPECT_EQ(small.levels, 1);
+    EXPECT_EQ(small.EdgeAt(3), 200);
+  }
+}
 TEST(Dependencies, Ordered) {
   Neighbors refs = {{2, 3}, {2, 3}, {0, 3}, {0, 1}};
   PassDependencies g(refs, true);
@@ -159,6 +228,77 @@ TEST(Api, Errors) {
 #endif
 }
 #ifdef ACMMP_HAS_CUDA
+TEST(Gpu, MixedNativeAndCappedSizes) {
+  auto scene = Synthetic();
+  std::vector<uint8_t> pixels(1801 * 99);
+  for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = uint8_t(i * 37 + i / 181);
+  auto& wide = scene.views.front();
+  wide.image = {pixels.data(), 1801, 99, 1801, PixelFormat::kGray8};
+  wide.camera.width = 1801;
+  wide.camera.height = 99;
+  wide.camera.intrinsic[2] = 900;
+  wide.camera.intrinsic[5] = 49;
+  Reconstructor engine;
+  Options options;
+  options.gpu_streams = 1;
+  options.patchmatch_iterations = 1;
+  options.geometric_iterations = 0;
+  options.planar_prior = false;
+  for (int cap : {0, 1000, 0}) {
+    options.max_image_size = cap;
+    ASSERT_TRUE(bool(engine.Initialize(options)));
+    Result result;
+    auto status = engine.Reconstruct(scene, result);
+    ASSERT_TRUE(bool(status)) << status.message;
+    ASSERT_EQ(result.statistics.levels.size(), 4u);
+    // The first level reports the scene maximum, including the unchanged 127-pixel views.
+    EXPECT_EQ(result.statistics.levels.front().width, cap ? 127 : 225);
+    ASSERT_EQ(result.maps.size(), scene.views.size());
+    EXPECT_EQ(result.maps[0].camera.width, cap ? 1000u : 1801u);
+    EXPECT_EQ(result.maps[0].camera.height, cap ? 55u : 99u);
+    EXPECT_EQ(result.maps[0].depth.size(), cap ? 55000u : 178299u);
+    EXPECT_EQ(result.maps[1].camera.width, 127u);
+    EXPECT_EQ(result.maps[1].camera.height, 97u);
+  }
+}
+TEST(Gpu, ProfileMatchesActualFinalEdge) {
+  const auto scene = Synthetic();
+  Reconstructor engine;
+  Options probe;
+  probe.cpu_threads = probe.gpu_streams = 1;
+  probe.patchmatch_iterations = 1;
+  probe.geometric_iterations = 0;
+  probe.planar_prior = false;
+  ASSERT_TRUE(bool(engine.Initialize(probe)));
+  Result base;
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, base)));
+  const auto profile_path = std::filesystem::path(cv::tempfile(".json"));
+  {
+    cv::FileStorage out(profile_path.string(), cv::FileStorage::WRITE);
+    out << "profiles"
+        << "["
+        << "{"
+        << "hardware" << base.statistics.hardware << "sources" << 3 << "edge" << 127 << "threads"
+        << 1 << "streams" << 1 << "}"
+        << "]";
+  }
+  for (int max_size : {0, 1000}) {
+    Options tuned;
+    tuned.profile_path = profile_path.string();
+    tuned.max_image_size = max_size;
+    tuned.patchmatch_iterations = 1;
+    tuned.geometric_iterations = 0;
+    tuned.planar_prior = false;
+    ASSERT_TRUE(bool(engine.Initialize(tuned)));
+    Result result;
+    const auto status = engine.Reconstruct(scene, result);
+    ASSERT_TRUE(bool(status)) << status.message;
+    EXPECT_TRUE(result.statistics.tuned);
+    EXPECT_EQ(result.statistics.threads, 1);
+    EXPECT_EQ(result.statistics.streams, 1);
+  }
+  std::filesystem::remove(profile_path);
+}
 TEST(Gpu, AdaptiveUsesAllSources) {
   Reconstructor r;
   Scene scene = Synthetic();

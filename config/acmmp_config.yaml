@@ -9,7 +9,7 @@ runtime:
   host_memory_budget_mb: 8192
   profile_path: ""
 reconstruction:
-  max_image_size: 1000
+  max_image_size: 0  # Native resolution. Set a long-edge limit to downscale.
   min_scale_size: 200
   patch_size: 11
   radius_increment: 2

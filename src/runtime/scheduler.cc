@@ -14,7 +14,7 @@ int AvailableThreads() {
   if (sched_getaffinity(0, sizeof(set), &set) == 0) return std::max(1, CPU_COUNT(&set));
   return std::max(1u, std::thread::hardware_concurrency());
 }
-void ApplyRuntimeProfile(Options& o, int sources, Statistics& stats) {
+void ApplyRuntimeProfile(Options& o, int edge, int sources, Statistics& stats) {
   auto gpu = Probe(o.device_id);
   std::ifstream cpu("/proc/cpuinfo");
   std::string line;
@@ -25,7 +25,7 @@ void ApplyRuntimeProfile(Options& o, int sources, Statistics& stats) {
     cv::FileStorage file(o.profile_path, cv::FileStorage::READ);
     if (!file.isOpened()) throw Status{Error::kIo, "cannot read tuning profile", "initialize"};
     for (auto row : file["profiles"]) {
-      if (std::string(row["hardware"]) != stats.hardware || int(row["edge"]) != o.max_image_size ||
+      if (std::string(row["hardware"]) != stats.hardware || int(row["edge"]) != edge ||
           int(row["sources"]) != sources)
         continue;
       if (!o.cpu_threads) o.cpu_threads = int(row["threads"]);
@@ -37,21 +37,8 @@ void ApplyRuntimeProfile(Options& o, int sources, Statistics& stats) {
   ValidateOptions(o);
 }
 
-int PyramidDownsamplingSteps(const Camera& c, const Options& o) {
-  int levels = 0;
-  int size = std::min(o.max_image_size, int(std::max(c.width, c.height)));
-  while (size > o.min_scale_size) {
-    size /= 2;
-    ++levels;
-  }
-  return levels;
-}
-Frame BuildFrame(const View& v, const Options& o, int level, bool final) {
+void BuildFrame(const View& v, Frame& f, bool final) {
   auto& im = v.image;
-  int edge = std::min(o.max_image_size, int(std::max(im.width, im.height)));
-  Frame f;
-  f.camera =
-      ScaleCamera(v.camera, edge >> std::max(0, PyramidDownsamplingSteps(v.camera, o) - level));
   f.lens = ToLens(f.camera);
   cv::Mat input(im.height, im.width, im.format == PixelFormat::kGray8 ? CV_8UC1 : CV_8UC3,
                 const_cast<uint8_t*>(im.data), im.stride);
@@ -75,9 +62,11 @@ Frame BuildFrame(const View& v, const Options& o, int level, bool final) {
     else
       cv::cvtColor(input, color,
                    im.format == PixelFormat::kRgb8 ? cv::COLOR_RGB2BGR : cv::COLOR_GRAY2BGR);
-    cv::resize(color, f.color, target);
+    if (color.size() == target)
+      f.color = im.format == PixelFormat::kBgr8 ? color.clone() : color;
+    else
+      cv::resize(color, f.color, target);
   }
-  return f;
 }
 void ExtractValidDepths(Maps& map, const Lens& lens) {
   for (size_t i = 0; i < map.packed.total(); ++i) {
@@ -251,16 +240,19 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
   auto start = Clock::now();
   auto refs = ValidateScene(scene, o);
   stats.views.resize(scene.views.size());
-  int count = refs.size(), levels = 0, sources = 0;
+  int count = refs.size(), levels = 0, sources = 0, edge = 0;
+  std::vector<ImagePyramid> pyramids(count);
   for (int i = 0; i < count; ++i) {
-    levels = std::max(levels, PyramidDownsamplingSteps(scene.views[i].camera, o));
+    pyramids[i] = PlanImagePyramid(scene.views[i].camera, o);
+    levels = std::max(levels, pyramids[i].levels);
+    edge = std::max(edge, pyramids[i].edge);
     sources = std::max(sources, int(refs[i].size()));
   }
   if ((o.save_intermediate || o.save_triangulation) &&
       (o.diagnostics_directory.empty() ||
        !std::filesystem::create_directories(o.diagnostics_directory)))
     throw Status{Error::kIo, "diagnostics need a new directory", "initialize"};
-  ApplyRuntimeProfile(o, sources, stats);
+  ApplyRuntimeProfile(o, edge, sources, stats);
   std::unique_ptr<ThreadPool> pool;
   const int cores = AvailableThreads();
   size_t max_input_pixels = 0;
@@ -269,15 +261,14 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
   stats.prepare_ms = Ms(start);
   std::unique_ptr<DepthMapStore> previous;
   std::vector<Frame> frames(count);
-  for (int level = 0; level <= levels; ++level) {
+  for (int level = 0; level < levels; ++level) {
     Cancelled(cancel);
     auto scale_start = Clock::now();
     int width = 0, height = 0;
     size_t total = 0;
-    for (auto& v : scene.views) {
-      int edge = std::min(o.max_image_size, int(std::max(v.camera.width, v.camera.height)));
-      auto c =
-          ScaleCamera(v.camera, edge >> std::max(0, PyramidDownsamplingSteps(v.camera, o) - level));
+    for (int i = 0; i < count; ++i) {
+      auto& c = frames[i].camera;
+      c = ScaleCamera(scene.views[i].camera, pyramids[i].EdgeAt(level));
       width = std::max(width, int(c.width));
       height = std::max(height, int(c.height));
       total += size_t(c.width) * c.height;
@@ -298,14 +289,14 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
     const std::string scratch = plan.spill ? o.scratch_directory : std::string();
     pool->For(count, [&](int i) {
       Cancelled(cancel);
-      frames[i] = BuildFrame(scene.views[i], o, level, level == levels);
+      BuildFrame(scene.views[i], frames[i], level + 1 == levels);
     });
     auto gpu = CreateBackend(o, stats, width, height, sources + 1, plan);
     stats.pyramid_ms += Ms(scale_start);
     for (int round = 0; round <= o.geometric_iterations; ++round) {
       auto out = std::make_unique<DepthMapStore>(frames, scratch, stats);
       gpu->ResetCache();
-      RunPyramidPass(scene, o, stats, *pool, *gpu, frames, refs, level, round, level == levels,
+      RunPyramidPass(scene, o, stats, *pool, *gpu, frames, refs, level, round, level + 1 == levels,
                      previous.get(), *out, cancel);
       if (o.save_intermediate)
         for (int i = 0; i < count; ++i)

@@ -3,6 +3,13 @@
 #include <algorithm>
 
 namespace acmmp::detail {
+ImagePyramid PlanImagePyramid(const Camera& camera, const Options& options) {
+  const int native = int(std::max(camera.width, camera.height));
+  ImagePyramid p{options.max_image_size ? std::min(native, options.max_image_size) : native};
+  while (p.levels < ImagePyramid::kMaxLevels && p.EdgeAt(0) > options.min_scale_size) ++p.levels;
+  return p;
+}
+
 LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel, int width,
                     int height, int sources, int count, size_t total_pixels,
                     size_t max_input_pixels, int hardware_threads, size_t previous_resident_bytes) {

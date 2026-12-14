@@ -57,7 +57,9 @@ struct Options {
   int gpu_memory_budget_mb = 4096, gpu_memory_reserve_mb = 3072;
   int host_memory_budget_mb = 8192;
   std::string profile_path, scratch_directory;
-  int max_image_size = 1000, min_scale_size = 200;
+  // Zero preserves each input's resolution. A positive cap never upsamples.
+  // Halve the long edge until it fits min_scale_size or there are four levels.
+  int max_image_size = 0, min_scale_size = 200;
   int patch_size = 11, radius_increment = 2;
   float sigma_spatial = 5, sigma_color = 3;
   // Zero uses every available source during the per-pixel initialization.
