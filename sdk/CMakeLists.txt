@@ -27,6 +27,9 @@ install(DIRECTORY ${PROJECT_SOURCE_DIR}/config ${PROJECT_SOURCE_DIR}/docs DESTIN
 install(FILES ${PROJECT_SOURCE_DIR}/LICENSE ${PROJECT_SOURCE_DIR}/RELEASE.md
         DESTINATION ${CMAKE_INSTALL_DATADIR}/acmmp)
 install(FILES README.md DESTINATION .)
+if(ACMMP_ENABLE_CUDA)
+  install(FILES "${PROJECT_BINARY_DIR}/cuda-build.txt" DESTINATION ${CMAKE_INSTALL_DATADIR}/acmmp)
+endif()
 
 add_custom_target(acmmp_sdk
   COMMAND ${CMAKE_COMMAND} --install "${PROJECT_BINARY_DIR}"
@@ -34,3 +37,18 @@ add_custom_target(acmmp_sdk
   DEPENDS ${sdk_targets}
   COMMENT "Install the ACMMP SDK into the build tree"
   VERBATIM)
+
+if(ACMMP_ENABLE_CUDA)
+  find_program(ACMMP_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
+  if(ACMMP_CUOBJDUMP)
+    add_custom_target(acmmp_verify_cuda_sdk
+      COMMAND ${CMAKE_COMMAND}
+              "-DARCHITECTURES=${acmmp_cuda_architectures}"
+              "-DCUOBJDUMP=${ACMMP_CUOBJDUMP}"
+              "-DSDK_LIBRARY=${PROJECT_BINARY_DIR}/sdk-package/${CMAKE_INSTALL_LIBDIR}/$<TARGET_FILE_NAME:acmmp>"
+              -P "${PROJECT_SOURCE_DIR}/cmake/VerifyCudaSdk.cmake"
+      DEPENDS acmmp_sdk
+      COMMENT "Verify cubin and PTX coverage in the packaged SDK"
+      VERBATIM)
+  endif()
+endif()

@@ -39,6 +39,12 @@ cmake --install build --prefix "$PWD/install"
 
 无 CUDA 的开发机可设置 `-DACMMP_ENABLE_CUDA=OFF` 构建 CPU 模块及其测试。该配置调用完整重建会返回 `kNoDevice`。
 
+发布多架构 SDK 时用显式的 `CMAKE_CUDA_ARCHITECTURES` 清单。比如 `61-real;75-real;86-real;89-real;61-virtual;86-virtual` 会为所列设备生成 cubin 和 PTX。发行前用所选 Toolkit 的 `nvcc --list-gpu-code` 和 `nvcc --list-gpu-arch` 核对清单。构建目标 `acmmp_verify_cuda_sdk` 在 `build/sdk-package` 组包，并用同一工具链的 `cuobjdump` 检查实际架构。包内的 `share/acmmp/cuda-build.txt` 记录构建参数。
+
+可按实际场景调优 CUDA 流数和棋盘更新块，例如运行 `install/bin/acmmp_benchmark --input /path/to/scene --config config/acmmp_config.yaml --output /path/to/new-profile --grid 4x1 4x2 4x4 --tiles 16x16 32x8 16x8 32x4`。工具逐次核对输出摘要，生成版本化的 `profile.json`，随后通过 `acmmp_reconstruct --profile /path/to/new-profile/profile.json` 应用。将 `cpu_threads` 和 `gpu_streams` 设为 0 时采用匹配的调优建议，正数配置优先。运行时按 GPU、驱动、构建指纹和场景特征核对配置，每层重新计算可用显存。旧版调优文件仍可提供线程和流数。
+
+调优时附加 `--shared-gray 0 1` 可比较纹理路径和紧凑共享灰度块。共享块适用于 11×11 窗口、采样步长 2、至多 8 张源图的更新作业，并受实际内核资源限制。SM61 默认选择已验证的共享块，其他架构可以通过对应设备的调优结果启用。
+
 见 [开发与使用说明](docs/ACMMP开发与使用说明.md)、[版本记录](RELEASE.md) 和 [内存示例](examples/reconstruct_from_memory.cc)。
 
 ## 原始工作与许可证

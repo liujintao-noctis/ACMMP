@@ -1,33 +1,8 @@
 #pragma once
-#include <curand_kernel.h>
-
-#include <cfloat>
-
-#include "cuda/backend.h"
-
-namespace acmmp::detail {
-struct PatchMatchParams {
-  int patch_size, num_images, radius_increment, top_k;
-  float sigma_spatial, sigma_color, depth_min, depth_max;
-  bool geom_consistency, planar_prior, hierarchy;
-  unsigned long long seed;
-  float4* reference;
-};
-struct Inputs {
-  Lens cameras[33];
-  cudaTextureObject_t images[33], depths[33];
-};
-struct Buffers {
-  float4 *planes, *snapshot, *prior;
-  float *cost, *previous, *snapshot_cost;
-  curandState* random;
-  unsigned *selected, *mask;
-};
-}  // namespace acmmp::detail
 #include "patchmatch/depth_filter.cuh"
-#include "patchmatch/matching_cost.cuh"
-#include "patchmatch/plane_hypothesis.cuh"
+#include "patchmatch/patch_match_types.cuh"
 #include "patchmatch/propagation.cuh"
+
 namespace acmmp::detail {
 // Upsample depth and normal together, with the same range and spatial weights.
 __global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
@@ -63,12 +38,14 @@ __global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
   b.planes[y * c.width + x] = total;
 }
 
+template <int Capacity>
 __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, bool initial) {
   int2 pt = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
   Lens c = src->cameras[0];
   if (pt.x >= c.width || pt.y >= c.height) return;
   int i = pt.y * c.width + pt.x;
-  auto* state = b.random + i;
+  curandState rng;
+  auto* state = &rng;
   curand_init(p.seed + 0x9e3779b97f4a7c15ULL * static_cast<unsigned>(i), 0, 0, state);
   float4 f;
   if (!initial || !(b.planes[i].w > 0) ||
@@ -84,8 +61,9 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
     f.w = PlaneOffsetAtDepth(c, pt, f.w, f);
   }
   b.planes[i] = f;
-  b.cost[i] = InitialCostAndSupport(src->images, src->cameras, pt, f, b.selected + i, p);
+  b.cost[i] = InitialCostAndSupport<Capacity>(src->images, src->cameras, pt, f, b.selected + i, p);
   b.previous[i] = b.cost[i];
+  SaveUniformState(rng, b.random[i]);
 }
 
 __device__ int2 CheckerboardPixel(int color) {
@@ -93,12 +71,17 @@ __device__ int2 CheckerboardPixel(int color) {
   return make_int2(x, 2 * (blockIdx.y * blockDim.y + threadIdx.y) + ((x + color) & 1));
 }
 
-template <int Capacity>
+template <int Capacity, bool CachedGray = false>
 __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, PatchMatchParams p,
                                                        int iter, int color) {
-  PropagateAndRefine<Capacity>(src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost,
-                               b.planes, b.cost, b.previous, b.random, b.selected, b.prior, b.mask,
-                               CheckerboardPixel(color), p, iter);
+  ReferenceTile tile;
+  if constexpr (CachedGray) {
+    extern __shared__ float reference_gray[];
+    tile = LoadReferenceTile(src->images[0], color, reference_gray);
+  }
+  PropagateAndRefine<Capacity, CachedGray>(
+      src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost, b.planes, b.cost,
+      b.previous, b.random, b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile);
 }
 __global__ void FilterDepth(Inputs* src, Buffers b, int color) {
   MedianFilterDepth(src->cameras, b.planes, b.cost, CheckerboardPixel(color));

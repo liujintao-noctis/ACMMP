@@ -1,9 +1,12 @@
 #pragma once
 #include <cstddef>
+#include <optional>
 
 #include "acmmp/acmmp_types.h"
 
 namespace acmmp::detail {
+inline constexpr int kPriorSupportCell = 5;
+
 struct ImagePyramid {
   static constexpr int kMaxLevels = 4;
   int edge;
@@ -14,10 +17,40 @@ struct ImagePyramid {
 
 ImagePyramid PlanImagePyramid(const Camera& camera, const Options& options);
 
+struct CudaLaunchLimits {
+  int threads_per_block, block_width, block_height;
+  int grid_width, grid_height;
+  size_t shared_bytes_per_block;
+};
+
+struct CudaTile {
+  int width, height;
+  constexpr bool operator==(CudaTile tile) const {
+    return width == tile.width && height == tile.height;
+  }
+  int GridWidth(int pixels) const { return (pixels - 1) / width + 1; }
+  int GridHeight(int pixels, int rows_per_thread = 1) const {
+    return (pixels - 1) / (height * rows_per_thread) + 1;
+  }
+  int Threads() const { return width * height; }
+};
+
+inline constexpr CudaTile kDefaultUpdateTile{16, 16};
+inline constexpr CudaTile kUpdateTiles[] = {kDefaultUpdateTile, {32, 8}, {16, 8}, {32, 4}};
+
+struct CudaUpdateConfig {
+  CudaTile tile = kDefaultUpdateTile;
+  std::optional<bool> shared_gray;
+};
+
+bool FitsCudaLaunch(const CudaLaunchLimits&, CudaTile, int width, int height, int rows_per_thread,
+                    size_t shared_bytes);
+
 struct LevelPlan {
   int threads = 0, streams = 0;
   size_t available = 0, workspace = 0, texture = 0, texture_limit = 0, host_bytes = 0;
   bool spill = false;
+  CudaUpdateConfig update;
 };
 
 LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel, int width,
