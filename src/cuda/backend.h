@@ -36,10 +36,16 @@ struct Job {
   const Prior* prior = nullptr;
 };
 struct Device {
-  std::string name;
-  size_t free_bytes, bytes_per_pixel;
+  std::string name, uuid;
+  int major, minor, multiprocessors, warp_size, driver_version, runtime_version;
+  int threads_per_sm, registers_per_block, registers_per_sm;
+  int max_texture_width, max_texture_height, async_engines;
+  bool concurrent_kernels;
+  size_t total_bytes, bytes_per_pixel, shared_bytes_per_sm;
+  CudaLaunchLimits launch;
 };
 Device Probe(int device);
+size_t FreeDeviceMemory();
 class Backend {
  public:
   virtual ~Backend() = default;
@@ -48,5 +54,6 @@ class Backend {
   virtual void ResetCache() = 0;
 };
 std::unique_ptr<Backend> CreateBackend(const Options&, Statistics&, int width, int height,
-                                       int max_views, const LevelPlan& plan);
+                                       int min_sources, int max_views, const Device&,
+                                       const LevelPlan& plan);
 }  // namespace acmmp::detail

@@ -11,7 +11,30 @@ import statistics
 import subprocess
 import time
 
-GRID = [(1, 1), (2, 1), (4, 1), (4, 2), (6, 2), (6, 3), (8, 3), (8, 4), (12, 4)]
+GRID = [(1, 1), (2, 1), (4, 1), (4, 2), (4, 4), (6, 2), (6, 3), (8, 3), (8, 4), (12, 4)]
+TILES = [(16, 16), (32, 8), (16, 8), (32, 4)]
+
+
+def request_pair(value):
+    try:
+        cpu, streams = (int(x) for x in value.split('x'))
+        if cpu > 0 and streams > 0:
+            return cpu, streams
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('use positive CPUxSTREAMS, for example 4x2')
+
+
+def read_rows(path):
+    with path.open() as stream:
+        return list(csv.DictReader(stream))
+
+
+def tile_pair(value):
+    tile = request_pair(value)
+    if tile not in TILES:
+        raise argparse.ArgumentTypeError('valid tiles are 16x16, 32x8, 16x8 and 32x4')
+    return tile
 
 
 def digest(folder):
@@ -29,25 +52,22 @@ def tune(args):
     args.output.mkdir(parents=True)
     rows = []
     reference = None
-    edge = None
-    threads = os.cpu_count() or 1
-    with (args.input / 'pair.txt').open() as f:
-        tokens = iter(f.read().split())
-        sources = 0
-        for _ in range(int(next(tokens))):
-            next(tokens)
-            count = int(next(tokens))
-            active = 0
-            for _ in range(count):
-                next(tokens)
-                active += float(next(tokens)) > 0
-            sources = max(sources, active)
+    versioned = False
+    threads = len(os.sched_getaffinity(0))
+    candidates = list(dict.fromkeys((cpu, gpu, bx, by, cache)
+                                   for cpu, gpu in args.grid if cpu <= threads
+                                   for bx, by in args.tiles for cache in args.shared_gray))
+    if not candidates:
+        raise ValueError(f'no trial fits the {threads} available CPU threads')
     for rep in range(-1, args.repeat):
-        grid = GRID[rep:] + GRID[:rep] if rep >= 0 else [GRID[0]]
-        for cpu, streams in grid:
-            if cpu > threads:
-                continue
-            name = f'trial_{rep}_{cpu}x{streams}'
+        offset = rep % len(candidates)
+        grid = candidates[offset:] + candidates[:offset] if rep >= 0 else [candidates[0]]
+        if rep >= 0 and rep % 2:
+            grid = grid[::-1]
+        for cpu, streams, bx, by, cache in grid:
+            name = f'trial_{rep}_{cpu}x{streams}_{bx}x{by}'
+            if cache is not None:
+                name += f'_shared_{cache}'
             out = args.output / name
             cmd = [args.binary, '--input', args.input, '--output', out, '--save-cost', '1',
                    '--cpu-threads', str(cpu), '--gpu-streams', str(streams)]
@@ -55,44 +75,77 @@ def tune(args):
                 cmd.extend(['--max-size', str(args.max_size)])
             if args.config:
                 cmd.extend(['--config', args.config])
+            if args.device is not None:
+                cmd.extend(['--device', str(args.device)])
+            request = None
+            if rep >= 0 and versioned:
+                request = args.output / (name + '.profile.json')
+                profile = dict(version=2, hardware=hardware, sources=sources, edge=edge,
+                               block_width=bx, block_height=by, threads=cpu, streams=streams)
+                if cache is not None:
+                    profile['shared_gray'] = cache
+                request.write_text(json.dumps(dict(profiles=[profile])))
+                cmd.extend(['--profile', request])
             start = time.monotonic()
             subprocess.run(cmd, check=True)
             wall = time.monotonic()-start
             stats = json.loads((out/'stats.json').read_text())
+            levels = read_rows(out/'levels.csv')
+            if not levels:
+                raise RuntimeError('empty levels.csv in ' + name)
             if rep == -1:
-                with (out/'levels.csv').open() as levels:
-                    level_rows = list(csv.DictReader(levels))
-                if not level_rows:
-                    raise RuntimeError('empty levels.csv in ' + name)
-                final = level_rows[-1]
+                final = levels[-1]
                 edge = max(int(final['width']), int(final['height']))
+                matching = read_rows(out/'matching.csv')
+                if not matching:
+                    raise RuntimeError('empty matching.csv in ' + name)
+                sources = max(int(row['source_count']) for row in matching)
+                hardware = stats['hardware']
+                versioned = ' | profile-2 ' in hardware
+                if not versioned and set(args.tiles) != {TILES[0]}:
+                    raise RuntimeError('non-default tiles require a binary with version 2 profiles')
+                if args.shared_gray != [None] and ' shared-gray ' not in hardware:
+                    raise RuntimeError('cache choices require a binary with shared gray profiles')
+            elif versioned and not stats['tuned']:
+                raise RuntimeError(f'trial {name}: profile did not match or CUDA layout was unavailable')
             signature = digest(out)
             if not reference:
                 reference = signature
             if signature != reference:
                 raise RuntimeError('result mismatch in '+name)
             if rep >= 0:
-                rows.append(dict(rep=rep, cpu=cpu, requested_streams=streams, seconds=wall, sha256=signature, **stats))
+                actual = ','.join(f"{row['cpu_threads']}x{row['gpu_streams']}" for row in levels)
+                rows.append(dict(rep=rep, cpu=cpu, requested_streams=streams, seconds=wall,
+                                 block_width=bx, block_height=by, shared_gray=cache,
+                                 actual=actual, sha256=signature, **stats))
             # Only discard data created by this trial, never an existing output directory.
             if not args.keep_trials:
                 (out/'stats.json').rename(args.output/(name+'.json'))
+                (out/'levels.csv').rename(args.output/(name+'.levels.csv'))
                 shutil.rmtree(out)
+                if request is not None:
+                    request.unlink(missing_ok=True)
     with (args.output/'timing.csv').open('w') as f:
         writer = csv.DictWriter(f, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
     groups = {}
     for row in rows:
-        key = int(row['threads']), int(row['streams'])
-        groups.setdefault(key, []).append(row['seconds'])
-    times = {key: statistics.median(values) for key, values in groups.items()}
+        key = (row['actual'], row['block_width'], row['block_height'], row['shared_gray'])
+        groups.setdefault(key, []).append(row)
+    times = {key: statistics.median(row['seconds'] for row in data)
+             for key, data in groups.items()}
     fastest = min(times.values())
-    cpu, streams = min((k for k, t in times.items() if t <= fastest*1.05),
-                       key=lambda k: (k[1], k[0]))
-    if edge is None:
-        raise RuntimeError('missing warmup edge measurement')
-    profile = dict(hardware=rows[0]['hardware'], sources=sources, threads=cpu,
-                   streams=streams, edge=edge, seconds=times[cpu, streams])
+    actual = min((key for key, duration in times.items() if duration <= fastest * 1.05),
+                 key=lambda key: (max(row['gpu_bytes'] for row in groups[key]), times[key]))
+    chosen = min(groups[actual], key=lambda row: (row['requested_streams'], row['cpu']))
+    profile = dict(version=2 if versioned else 1,
+                   hardware=chosen['hardware'], sources=sources, threads=chosen['cpu'],
+                   streams=chosen['requested_streams'], edge=edge, actual_levels=actual[0],
+                   block_width=actual[1], block_height=actual[2],
+                   seconds=times[actual], sha256=reference)
+    if actual[3] is not None:
+        profile['shared_gray'] = actual[3]
     (args.output/'profile.json').write_text(json.dumps(dict(profiles=[profile]), indent=2))
     print(profile)
 
@@ -104,6 +157,11 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--repeat', type=int, default=3)
+    parser.add_argument('--grid', type=request_pair, nargs='+', default=GRID, metavar='CPUxSTREAMS')
+    parser.add_argument('--tiles', type=tile_pair, nargs='+', default=[TILES[0]], metavar='BXxBY')
+    parser.add_argument('--shared-gray', type=int, choices=(0, 1), nargs='+', default=[None],
+                        help='compare texture reads (0) and the eligible shared gray tile (1)')
+    parser.add_argument('--device', type=int, help='logical CUDA device ordinal')
     parser.add_argument('--max-size', type=int, help='override YAML long-edge limit (0 = native)')
     parser.add_argument('--keep-trials', action='store_true')
     args = parser.parse_args()

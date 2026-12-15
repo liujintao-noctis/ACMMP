@@ -1,0 +1,5 @@
+#pragma once
+
+namespace acmmp::detail {
+inline constexpr char kProfileBuildId[] = "@profile_build_id@:$<CONFIG>";
+}

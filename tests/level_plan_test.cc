@@ -18,6 +18,23 @@ constexpr size_t kWorkspace = kPixels * kBytesPerPixel + 2 * MiB;
 constexpr size_t kTexture = 1024 * 704 * sizeof(float) + 65536;
 constexpr size_t kOneStream = kWorkspace + 18 * kTexture;
 
+TEST(CudaLaunchLimits, ChecksOddSizesAndSharedMemorySeparately) {
+  const CudaLaunchLimits limits{256, 32, 16, 32, 44, 49152};
+  const CudaTile tile{32, 8};
+  EXPECT_EQ(tile.GridWidth(999), 32);
+  EXPECT_EQ(tile.GridHeight(703, 2), 44);
+  EXPECT_TRUE(FitsCudaLaunch(limits, tile, 999, 703, 2, 6024));
+  EXPECT_FALSE(FitsCudaLaunch(limits, tile, 999, 705, 2, 6024));
+  EXPECT_FALSE(FitsCudaLaunch(limits, tile, 999, 703, 2, 65536));
+  EXPECT_FALSE(FitsCudaLaunch(limits, {64, 4}, 999, 703, 2, 0));
+  EXPECT_FALSE(FitsCudaLaunch(limits, {32, 16}, 999, 703, 2, 0));
+  EXPECT_FALSE(FitsCudaLaunch(limits, {0, 8}, 999, 703, 2, 0));
+  EXPECT_FALSE(FitsCudaLaunch(limits, {16, 0}, 999, 703, 2, 0));
+  EXPECT_FALSE(FitsCudaLaunch(limits, tile, 0, 703, 2, 0));
+  EXPECT_FALSE(FitsCudaLaunch(limits, tile, 999, 0, 2, 0));
+  EXPECT_FALSE(FitsCudaLaunch(limits, tile, 999, 703, 0, 0));
+}
+
 class LevelPlanner : public testing::Test {
  protected:
   Options o;

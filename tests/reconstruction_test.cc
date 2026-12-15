@@ -299,6 +299,130 @@ TEST(Gpu, ProfileMatchesActualFinalEdge) {
   }
   std::filesystem::remove(profile_path);
 }
+
+TEST(Gpu, VersionedProfileMatchesWorkloadAndPreservesOutput) {
+  const auto scene = Synthetic();
+  Reconstructor engine;
+  const auto profile_path = std::filesystem::path(cv::tempfile(".json"));
+  for (int patch_size : {11, 5}) {
+    Options o;
+    o.cpu_threads = o.gpu_streams = 1;
+    o.patch_size = patch_size;
+    o.patchmatch_iterations = 1;
+    o.geometric_iterations = 0;
+    o.planar_prior = false;
+    Result original;
+    ASSERT_TRUE(bool(engine.Initialize(o)));
+    ASSERT_TRUE(bool(engine.Reconstruct(scene, original)));
+
+    o.profile_path = profile_path.string();
+    for (int shared_gray : {0, 1}) {
+      {
+        cv::FileStorage out(profile_path.string(), cv::FileStorage::WRITE);
+        out << "profiles"
+            << "["
+            << "{"
+            << "version" << 2 << "hardware" << original.statistics.hardware << "sources" << 3
+            << "edge" << 127 << "threads" << 2 << "streams" << 2 << "block_width" << 32
+            << "block_height" << 8 << "shared_gray" << shared_gray << "}"
+            << "]";
+      }
+      Result tuned;
+      ASSERT_TRUE(bool(engine.Initialize(o)));
+      ASSERT_TRUE(bool(engine.Reconstruct(scene, tuned)));
+      EXPECT_EQ(tuned.statistics.tuned, shared_gray == 0 || patch_size == 11);
+      EXPECT_EQ(tuned.statistics.threads, 1);
+      EXPECT_EQ(tuned.statistics.streams, 1);
+      ASSERT_EQ(tuned.maps.size(), original.maps.size());
+      for (size_t i = 0; i < tuned.maps.size(); ++i) {
+        EXPECT_EQ(tuned.maps[i].depth, original.maps[i].depth);
+        EXPECT_EQ(tuned.maps[i].normal, original.maps[i].normal);
+        EXPECT_EQ(tuned.maps[i].cost, original.maps[i].cost);
+      }
+    }
+
+    o.patchmatch_iterations = 2;
+    Result changed;
+    ASSERT_TRUE(bool(engine.Initialize(o)));
+    ASSERT_TRUE(bool(engine.Reconstruct(scene, changed)));
+    EXPECT_FALSE(changed.statistics.tuned);
+  }
+  std::filesystem::remove(profile_path);
+}
+
+TEST(Gpu, RejectsInvalidVersionedProfileEntries) {
+  const auto scene = Synthetic();
+  Reconstructor engine;
+  Options base;
+  base.cpu_threads = base.gpu_streams = 1;
+  base.patchmatch_iterations = 1;
+  base.geometric_iterations = 0;
+  base.planar_prior = false;
+  Result baseline;
+  ASSERT_TRUE(bool(engine.Initialize(base)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, baseline)));
+
+  const auto profile_path = std::filesystem::path(cv::tempfile(".json"));
+  auto run_with = [&](const std::string& json_body) {
+    {
+      std::ofstream out(profile_path);
+      out << json_body;
+    }
+    Options o = base;
+    o.cpu_threads = 0;
+    o.gpu_streams = 0;
+    o.profile_path = profile_path.string();
+    Result res;
+    EXPECT_TRUE(bool(engine.Initialize(o)));
+    EXPECT_TRUE(bool(engine.Reconstruct(scene, res)));
+    return res;
+  };
+
+  const std::string& hw = baseline.statistics.hardware;
+  const auto pos = hw.find(" | profile-2 ");
+  ASSERT_NE(pos, std::string::npos);
+  const std::string legacy = hw.substr(0, pos);
+
+  // Unknown v2 tile must not report tuned=true or override threads/streams.
+  auto bad_tile = run_with(
+      R"({"profiles":[{"version":2,"hardware":")" + hw +
+      R"(","sources":3,"edge":127,"threads":1,"streams":1,"block_width":64,"block_height":4}]})");
+  EXPECT_FALSE(bad_tile.statistics.tuned);
+
+  // Missing v2 tile must not report tuned=true.
+  auto missing_tile = run_with(R"({"profiles":[{"version":2,"hardware":")" + hw +
+                               R"(","sources":3,"edge":127,"threads":1,"streams":1}]})");
+  EXPECT_FALSE(missing_tile.statistics.tuned);
+
+  // Invalid shared_gray value must not match.
+  auto bad_shared = run_with(
+      R"({"profiles":[{"version":2,"hardware":")" + hw +
+      R"(","sources":3,"edge":127,"threads":1,"streams":1,"block_width":32,"block_height":8,"shared_gray":2}]})");
+  EXPECT_FALSE(bad_shared.statistics.tuned);
+
+  // Negative version must not fall through to legacy matching.
+  auto bad_ver = run_with(R"({"profiles":[{"version":-1,"hardware":")" + legacy +
+                          R"(","sources":3,"edge":127,"threads":1,"streams":1}]})");
+  EXPECT_FALSE(bad_ver.statistics.tuned);
+
+  // JSON boolean shared_gray must be accepted cleanly.
+  for (const char* flag : {"false", "true"}) {
+    auto ok = run_with(
+        R"({"profiles":[{"version":2,"hardware":")" + hw +
+        R"(","sources":3,"edge":127,"threads":1,"streams":1,"block_width":32,"block_height":8,"shared_gray":)" +
+        flag + R"(}]})");
+    EXPECT_TRUE(ok.statistics.tuned);
+    EXPECT_EQ(ok.statistics.threads, 1);
+    EXPECT_EQ(ok.statistics.streams, 1);
+    ASSERT_EQ(ok.maps.size(), baseline.maps.size());
+    for (size_t i = 0; i < ok.maps.size(); ++i) {
+      EXPECT_EQ(ok.maps[i].depth, baseline.maps[i].depth);
+      EXPECT_EQ(ok.maps[i].cost, baseline.maps[i].cost);
+    }
+  }
+  std::filesystem::remove(profile_path);
+}
+
 TEST(Gpu, AdaptiveUsesAllSources) {
   Reconstructor r;
   Scene scene = Synthetic();
