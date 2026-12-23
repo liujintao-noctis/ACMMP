@@ -187,54 +187,55 @@ class Engine final : public Backend {
         if (i && job.pass == Pass::Geometry)
           inputs->depths[i] = Acquire(job.depths[i - 1], w, staged, false);
       }
+      auto* d = w.device.ptr;
+      CUDA_TRY(cudaMemcpyAsync(d, inputs, offsetof(Inputs, pairs), cudaMemcpyHostToDevice, s));
+      auto upload = [&](void* dst, const void* src, size_t floats) {
+        memcpy(transfer, src, floats * 4);
+        CUDA_TRY(cudaMemcpyAsync(dst, transfer, floats * 4, cudaMemcpyHostToDevice, s));
+        transfer += floats;
+      };
+      bool upsample = job.initial && (job.prev_w != ref.width || job.prev_h != ref.height);
+      if (job.initial)
+        upload(upsample ? b.snapshot : b.planes, job.initial, size_t(job.prev_w) * job.prev_h * 4);
+      if (job.prior) {
+        upload(b.cost, job.cost, n);
+        upload(b.prior, job.prior->planes.data(), 4 * n);
+        upload(b.mask, job.prior->mask.data(), n);
+      }
+      unsigned long long seed = o.random_seed;
+      for (unsigned x : {job.id, unsigned(job.level), unsigned(job.round), unsigned(job.pass)})
+        seed = (seed ^ x) * 0x9e3779b97f4a7c15ULL;
+      PatchMatchParams params{o.patch_size,
+                              int(job.images.size()),
+                              o.radius_increment,
+                              view.initial_top_k,
+                              o.sigma_spatial,
+                              o.sigma_color,
+                              ref.depth_min,
+                              ref.depth_max,
+                              job.pass == Pass::Geometry,
+                              job.pass == Pass::Prior,
+                              job.level > 0 && job.pass != Pass::Geometry,
+                              seed,
+                              w.reference.ptr,
+                              d->pairs};
+      w.inputs.Record(s);
+      const bool reject_unsupported = job.final_level && job.round == o.geometric_iterations &&
+                                      (job.pass != Pass::Photo || !o.planar_prior);
+      LaunchPatchMatch(d, b, params, job, o.patchmatch_iterations, upsample, reject_unsupported,
+                       launch_, s, w.upsampled.id);
+      w.kernels.Record(s);
+      CUDA_TRY(cudaMemcpyAsync(w.transfers.ptr, b.planes, n * sizeof(float4),
+                               cudaMemcpyDeviceToHost, s));
+      CUDA_TRY(cudaMemcpyAsync(w.transfers.ptr + 4 * n, b.cost, n * sizeof(float),
+                               cudaMemcpyDeviceToHost, s));
+      w.done.Record(s);
     } catch (...) {
+      cudaStreamSynchronize(s);
       for (auto* t : w.leases) --t->refs;
       w.leases.clear();
       throw;
     }
-    auto* d = w.device.ptr;
-    CUDA_TRY(cudaMemcpyAsync(d, inputs, offsetof(Inputs, pairs), cudaMemcpyHostToDevice, s));
-    auto upload = [&](void* dst, const void* src, size_t floats) {
-      memcpy(transfer, src, floats * 4);
-      CUDA_TRY(cudaMemcpyAsync(dst, transfer, floats * 4, cudaMemcpyHostToDevice, s));
-      transfer += floats;
-    };
-    bool upsample = job.initial && (job.prev_w != ref.width || job.prev_h != ref.height);
-    if (job.initial)
-      upload(upsample ? b.snapshot : b.planes, job.initial, size_t(job.prev_w) * job.prev_h * 4);
-    if (job.prior) {
-      upload(b.cost, job.cost, n);
-      upload(b.prior, job.prior->planes.data(), 4 * n);
-      upload(b.mask, job.prior->mask.data(), n);
-    }
-    unsigned long long seed = o.random_seed;
-    for (unsigned x : {job.id, unsigned(job.level), unsigned(job.round), unsigned(job.pass)})
-      seed = (seed ^ x) * 0x9e3779b97f4a7c15ULL;
-    PatchMatchParams params{o.patch_size,
-                            int(job.images.size()),
-                            o.radius_increment,
-                            view.initial_top_k,
-                            o.sigma_spatial,
-                            o.sigma_color,
-                            ref.depth_min,
-                            ref.depth_max,
-                            job.pass == Pass::Geometry,
-                            job.pass == Pass::Prior,
-                            job.level > 0 && job.pass != Pass::Geometry,
-                            seed,
-                            w.reference.ptr,
-                            d->pairs};
-    w.inputs.Record(s);
-    const bool reject_unsupported = job.final_level && job.round == o.geometric_iterations &&
-                                    (job.pass != Pass::Photo || !o.planar_prior);
-    LaunchPatchMatch(d, b, params, job, o.patchmatch_iterations, upsample, reject_unsupported,
-                     launch_, s, w.upsampled.id);
-    w.kernels.Record(s);
-    CUDA_TRY(
-        cudaMemcpyAsync(w.transfers.ptr, b.planes, n * sizeof(float4), cudaMemcpyDeviceToHost, s));
-    CUDA_TRY(cudaMemcpyAsync(w.transfers.ptr + 4 * n, b.cost, n * sizeof(float),
-                             cudaMemcpyDeviceToHost, s));
-    w.done.Record(s);
   }
   bool Complete(int slot, float* packed, float* cost) override {
     auto& w = *slots_[slot];

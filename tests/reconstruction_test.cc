@@ -405,6 +405,22 @@ TEST(Gpu, RejectsInvalidVersionedProfileEntries) {
                           R"(","sources":3,"edge":127,"threads":1,"streams":1}]})");
   EXPECT_FALSE(bad_ver.statistics.tuned);
 
+  // Non-integer version must not coerce to legacy version 0.
+  auto string_ver = run_with(R"({"profiles":[{"version":"2","hardware":")" + legacy +
+                             R"(","sources":3,"edge":127,"threads":1,"streams":1}]})");
+  EXPECT_FALSE(string_ver.statistics.tuned);
+
+  // Non-positive or missing threads/streams must be skipped instead of failing or claiming tuned.
+  auto bad_threads = run_with(
+      R"({"profiles":[{"version":2,"hardware":")" + hw +
+      R"(","sources":3,"edge":127,"threads":-1,"streams":1,"block_width":32,"block_height":8}]})");
+  EXPECT_FALSE(bad_threads.statistics.tuned);
+
+  auto zero_streams = run_with(
+      R"({"profiles":[{"version":2,"hardware":")" + hw +
+      R"(","sources":3,"edge":127,"threads":1,"streams":0,"block_width":32,"block_height":8}]})");
+  EXPECT_FALSE(zero_streams.statistics.tuned);
+
   // JSON boolean shared_gray must be accepted cleanly.
   for (const char* flag : {"false", "true"}) {
     auto ok = run_with(

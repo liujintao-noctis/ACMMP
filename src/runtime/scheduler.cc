@@ -77,15 +77,23 @@ CudaUpdateConfig ApplyRuntimeProfile(Options& o, const Device& gpu, int edge, in
     cv::FileStorage file(o.profile_path, cv::FileStorage::READ);
     if (!file.isOpened()) throw Status{Error::kIo, "cannot read tuning profile", "initialize"};
     for (auto row : file["profiles"]) {
+      if (!row.isMap()) continue;
+      if (!row["version"].empty() && !row["version"].isInt()) continue;
       const int version = row["version"].empty() ? 0 : int(row["version"]);
       if (version < 0 || version > 2) continue;
+      if (!row["hardware"].isString() || !row["edge"].isInt() || !row["sources"].isInt() ||
+          !row["threads"].isInt() || !row["streams"].isInt())
+        continue;
+      const int threads = int(row["threads"]);
+      const int streams = int(row["streams"]);
+      if (threads <= 0 || streams <= 0) continue;
       const std::string hardware = row["hardware"];
       const bool compatible = version == 2 ? hardware == stats.hardware
                                            : (hardware == stats.hardware || hardware == legacy);
       if (!compatible || int(row["edge"]) != edge || int(row["sources"]) != sources) continue;
       CudaUpdateConfig candidate = update;
       if (version == 2) {
-        if (row["block_width"].empty() || row["block_height"].empty()) continue;
+        if (!row["block_width"].isInt() || !row["block_height"].isInt()) continue;
         const CudaTile requested{int(row["block_width"]), int(row["block_height"])};
         bool known_tile = false;
         for (auto valid : kUpdateTiles)
@@ -101,8 +109,8 @@ CudaUpdateConfig ApplyRuntimeProfile(Options& o, const Device& gpu, int edge, in
           candidate.shared_gray = shared_gray;
         }
       }
-      if (!o.cpu_threads) o.cpu_threads = int(row["threads"]);
-      if (!o.gpu_streams) o.gpu_streams = int(row["streams"]);
+      if (!o.cpu_threads) o.cpu_threads = threads;
+      if (!o.gpu_streams) o.gpu_streams = streams;
       update = candidate;
       stats.tuned = true;
       break;
