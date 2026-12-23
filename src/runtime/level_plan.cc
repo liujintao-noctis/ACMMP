@@ -10,6 +10,16 @@ ImagePyramid PlanImagePyramid(const Camera& camera, const Options& options) {
   return p;
 }
 
+bool FitsCudaLaunch(const CudaLaunchLimits& limits, CudaTile tile, int width, int height,
+                    int rows_per_thread, size_t shared_bytes) {
+  return tile.width > 0 && tile.height > 0 && width > 0 && height > 0 && rows_per_thread > 0 &&
+         tile.width <= limits.block_width && tile.height <= limits.block_height &&
+         tile.Threads() <= limits.threads_per_block &&
+         shared_bytes <= limits.shared_bytes_per_block &&
+         tile.GridWidth(width) <= limits.grid_width &&
+         tile.GridHeight(height, rows_per_thread) <= limits.grid_height;
+}
+
 LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel, int width,
                     int height, int sources, int count, size_t total_pixels,
                     size_t max_input_pixels, int hardware_threads, size_t previous_resident_bytes) {
@@ -26,13 +36,23 @@ LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel,
   // Budget disjoint reference/source textures and both depth generations conservatively.
   const size_t streams_bytes = p.workspace + 2 * (sources + 1) * p.texture;
   if (p.available < margin + streams_bytes)
-    throw Status{Error::kResource, "one GPU workspace exceeds memory budget", "allocate"};
+    throw Status{Error::kResource,
+                 "one GPU workspace requires " + std::to_string(margin + streams_bytes) +
+                     " bytes, available budget " + std::to_string(p.available) + " bytes",
+                 "allocate"};
   const int cpu_limit = std::min(count, std::max(1, hardware_threads));
   const int workers = o.cpu_threads ? std::min(o.cpu_threads, cpu_limit) : cpu_limit;
   const int request = o.gpu_streams ? o.gpu_streams : std::max(1, workers / 2);
   const int max_streams =
       int(std::min<size_t>(std::min(count, request), (p.available - margin) / streams_bytes));
   const size_t host_budget = size_t(o.host_memory_budget_mb) * MiB;
+  const size_t support_cells =
+      size_t((width - 1) / kPriorSupportCell + 1) * ((height - 1) / kPriorSupportCell + 1);
+  // A planar worker holds one owner ID per pixel, two ray tables, and at
+  // most two four-float planes per support point.
+  const size_t prior_scratch =
+      o.planar_prior ? pixels * sizeof(int) + (width + height + 8 * support_cells) * sizeof(float)
+                     : 0;
   // Try every feasible in-memory plan before considering disk-backed depth.
   for (bool spill : {false, true}) {
     if (spill && o.scratch_directory.empty()) break;
@@ -41,7 +61,8 @@ LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel,
       for (int threads = max_threads; threads > 0; --threads) {
         const size_t prepare = size_t(threads) * max_input_pixels * 8;
         const size_t working = pixels * (size_t(20) * (threads + streams) +
-                                         streams * (10 + 2 * (sources + 1)) * 4 + 24);
+                                         streams * (10 + 2 * (sources + 1)) * 4 + 24) +
+                               threads * prior_scratch;
         const size_t buffers = total_pixels * 8 + std::max(prepare, working);
         // The first fine pass still reads the preceding level. Mapping only the
         // new generation cannot free a coarse store already resident in RAM.

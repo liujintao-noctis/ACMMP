@@ -1,89 +1,10 @@
 #pragma once
+#include <cfloat>
+
+#include "patchmatch/camera_pair.cuh"
 #include "patchmatch/plane_hypothesis.cuh"
+#include "patchmatch/shared_tile.cuh"
 namespace acmmp::detail {
-__device__ void ComputeHomography(const Lens ref_camera, const Lens src_camera,
-                                  const float4 plane_hypothesis, float* H) {
-  float ref_C[3];
-  float src_C[3];
-  ref_C[0] = -(ref_camera.R[0] * ref_camera.t[0] + ref_camera.R[3] * ref_camera.t[1] +
-               ref_camera.R[6] * ref_camera.t[2]);
-  ref_C[1] = -(ref_camera.R[1] * ref_camera.t[0] + ref_camera.R[4] * ref_camera.t[1] +
-               ref_camera.R[7] * ref_camera.t[2]);
-  ref_C[2] = -(ref_camera.R[2] * ref_camera.t[0] + ref_camera.R[5] * ref_camera.t[1] +
-               ref_camera.R[8] * ref_camera.t[2]);
-  src_C[0] = -(src_camera.R[0] * src_camera.t[0] + src_camera.R[3] * src_camera.t[1] +
-               src_camera.R[6] * src_camera.t[2]);
-  src_C[1] = -(src_camera.R[1] * src_camera.t[0] + src_camera.R[4] * src_camera.t[1] +
-               src_camera.R[7] * src_camera.t[2]);
-  src_C[2] = -(src_camera.R[2] * src_camera.t[0] + src_camera.R[5] * src_camera.t[1] +
-               src_camera.R[8] * src_camera.t[2]);
-
-  float R_relative[9];
-  float C_relative[3];
-  float t_relative[3];
-  R_relative[0] = src_camera.R[0] * ref_camera.R[0] + src_camera.R[1] * ref_camera.R[1] +
-                  src_camera.R[2] * ref_camera.R[2];
-  R_relative[1] = src_camera.R[0] * ref_camera.R[3] + src_camera.R[1] * ref_camera.R[4] +
-                  src_camera.R[2] * ref_camera.R[5];
-  R_relative[2] = src_camera.R[0] * ref_camera.R[6] + src_camera.R[1] * ref_camera.R[7] +
-                  src_camera.R[2] * ref_camera.R[8];
-  R_relative[3] = src_camera.R[3] * ref_camera.R[0] + src_camera.R[4] * ref_camera.R[1] +
-                  src_camera.R[5] * ref_camera.R[2];
-  R_relative[4] = src_camera.R[3] * ref_camera.R[3] + src_camera.R[4] * ref_camera.R[4] +
-                  src_camera.R[5] * ref_camera.R[5];
-  R_relative[5] = src_camera.R[3] * ref_camera.R[6] + src_camera.R[4] * ref_camera.R[7] +
-                  src_camera.R[5] * ref_camera.R[8];
-  R_relative[6] = src_camera.R[6] * ref_camera.R[0] + src_camera.R[7] * ref_camera.R[1] +
-                  src_camera.R[8] * ref_camera.R[2];
-  R_relative[7] = src_camera.R[6] * ref_camera.R[3] + src_camera.R[7] * ref_camera.R[4] +
-                  src_camera.R[8] * ref_camera.R[5];
-  R_relative[8] = src_camera.R[6] * ref_camera.R[6] + src_camera.R[7] * ref_camera.R[7] +
-                  src_camera.R[8] * ref_camera.R[8];
-  C_relative[0] = (ref_C[0] - src_C[0]);
-  C_relative[1] = (ref_C[1] - src_C[1]);
-  C_relative[2] = (ref_C[2] - src_C[2]);
-  t_relative[0] = src_camera.R[0] * C_relative[0] + src_camera.R[1] * C_relative[1] +
-                  src_camera.R[2] * C_relative[2];
-  t_relative[1] = src_camera.R[3] * C_relative[0] + src_camera.R[4] * C_relative[1] +
-                  src_camera.R[5] * C_relative[2];
-  t_relative[2] = src_camera.R[6] * C_relative[0] + src_camera.R[7] * C_relative[1] +
-                  src_camera.R[8] * C_relative[2];
-
-  H[0] = R_relative[0] - t_relative[0] * plane_hypothesis.x / plane_hypothesis.w;
-  H[1] = R_relative[1] - t_relative[0] * plane_hypothesis.y / plane_hypothesis.w;
-  H[2] = R_relative[2] - t_relative[0] * plane_hypothesis.z / plane_hypothesis.w;
-  H[3] = R_relative[3] - t_relative[1] * plane_hypothesis.x / plane_hypothesis.w;
-  H[4] = R_relative[4] - t_relative[1] * plane_hypothesis.y / plane_hypothesis.w;
-  H[5] = R_relative[5] - t_relative[1] * plane_hypothesis.z / plane_hypothesis.w;
-  H[6] = R_relative[6] - t_relative[2] * plane_hypothesis.x / plane_hypothesis.w;
-  H[7] = R_relative[7] - t_relative[2] * plane_hypothesis.y / plane_hypothesis.w;
-  H[8] = R_relative[8] - t_relative[2] * plane_hypothesis.z / plane_hypothesis.w;
-
-  float tmp[9];
-  tmp[0] = H[0] / ref_camera.K[0];
-  tmp[1] = H[1] / ref_camera.K[4];
-  tmp[2] =
-      -H[0] * ref_camera.K[2] / ref_camera.K[0] - H[1] * ref_camera.K[5] / ref_camera.K[4] + H[2];
-  tmp[3] = H[3] / ref_camera.K[0];
-  tmp[4] = H[4] / ref_camera.K[4];
-  tmp[5] =
-      -H[3] * ref_camera.K[2] / ref_camera.K[0] - H[4] * ref_camera.K[5] / ref_camera.K[4] + H[5];
-  tmp[6] = H[6] / ref_camera.K[0];
-  tmp[7] = H[7] / ref_camera.K[4];
-  tmp[8] =
-      -H[6] * ref_camera.K[2] / ref_camera.K[0] - H[7] * ref_camera.K[5] / ref_camera.K[4] + H[8];
-
-  H[0] = src_camera.K[0] * tmp[0] + src_camera.K[2] * tmp[6];
-  H[1] = src_camera.K[0] * tmp[1] + src_camera.K[2] * tmp[7];
-  H[2] = src_camera.K[0] * tmp[2] + src_camera.K[2] * tmp[8];
-  H[3] = src_camera.K[4] * tmp[3] + src_camera.K[5] * tmp[6];
-  H[4] = src_camera.K[4] * tmp[4] + src_camera.K[5] * tmp[7];
-  H[5] = src_camera.K[4] * tmp[5] + src_camera.K[5] * tmp[8];
-  H[6] = src_camera.K[8] * tmp[6];
-  H[7] = src_camera.K[8] * tmp[7];
-  H[8] = src_camera.K[8] * tmp[8];
-}
-
 __device__ float2 WarpPixelToSource(const float* H, const int2 p) {
   float z = H[6] * p.x + H[7] * p.y + H[8];
   return make_float2((H[0] * p.x + H[1] * p.y + H[2]) / z, (H[3] * p.x + H[4] * p.y + H[5]) / z);
@@ -152,15 +73,16 @@ __global__ void ComputeReferencePatchStats(Inputs* src, PatchMatchParams p) {
   square *= inv;
   p.reference[y * c.width + x] = make_float4(center, inv, sum, hi > lo ? square - sum * sum : 0.f);
 }
+template <bool CachedGray = false>
 __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Lens ref_camera,
                                   const cudaTextureObject_t src_image, const Lens src_camera,
-                                  const int2 p, const float4 plane_hypothesis,
-                                  const PatchMatchParams params) {
+                                  int source, const int2 p, const float4 plane_hypothesis,
+                                  const PatchMatchParams params, const ReferenceTile& tile = {}) {
   const float cost_max = 2.0f;
   int radius = params.patch_size / 2;
 
   float H[9];
-  ComputeHomography(ref_camera, src_camera, plane_hypothesis, H);
+  ComputeHomography(ref_camera, src_camera, params.pairs[source - 1], plane_hypothesis, H);
   // Z_source/Z_reference is affine over this sampled rectangle. Its
   // minimum occurs at a corner. Check once, before any texture lookup.
   const int last = (2 * radius / params.radius_increment) * params.radius_increment - radius;
@@ -186,15 +108,14 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
 
       for (int j = -radius; j < radius + 1; j += params.radius_increment) {
         const int2 ref_pt = make_int2(p.x + i, p.y + j);
-        const float ref_pix = tex2D<float>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
+        const float ref_pix = tile.Sample<CachedGray>(ref_image, ref_pt);
         const float2 src_pt = WarpPixelToSource(H, ref_pt);
         const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
         src_lo = fminf(src_lo, src_pix);
         src_hi = fmaxf(src_hi, src_pix);
 
-        float weight = ComputeBilateralWeight(i, j, ref_pix, ref_center_pix, params.sigma_spatial,
-                                              params.sigma_color);
-
+        const float weight = ComputeBilateralWeight(i, j, ref_pix, ref_center_pix,
+                                                    params.sigma_spatial, params.sigma_color);
         sum_src_row += weight * src_pix;
         sum_src_src_row += weight * src_pix * src_pix;
         sum_ref_src_row += weight * ref_pix * src_pix;
@@ -222,19 +143,20 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
   }
 }
 
+template <int Capacity>
 __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const Lens* cameras,
                                        const int2 p, const float4 plane_hypothesis,
                                        unsigned int* selected_views,
                                        const PatchMatchParams params) {
   float cost_max = 2.0f;
-  float cost_vector[32] = {2.0f};
-  float cost_vector_copy[32] = {2.0f};
+  float cost_vector[Capacity] = {2.0f};
+  float cost_vector_copy[Capacity] = {2.0f};
   int cost_count = 0;
   int num_valid_views = 0;
 
   for (int i = 1; i < params.num_images; ++i) {
-    float c =
-        BilateralNccCost(images[0], cameras[0], images[i], cameras[i], p, plane_hypothesis, params);
+    float c = BilateralNccCost(images[0], cameras[0], images[i], cameras[i], i, p, plane_hypothesis,
+                               params);
     cost_vector[i - 1] = c;
     cost_vector_copy[i - 1] = c;
     cost_count++;
@@ -264,12 +186,13 @@ __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const 
   }
 }
 
+template <bool CachedGray>
 __device__ void ComputeSourceCosts(const cudaTextureObject_t* images, const Lens* cameras,
                                    const int2 p, const float4 plane_hypothesis, float* cost_vector,
-                                   const PatchMatchParams params) {
+                                   const PatchMatchParams params, const ReferenceTile& tile) {
   for (int i = 1; i < params.num_images; ++i) {
-    cost_vector[i - 1] =
-        BilateralNccCost(images[0], cameras[0], images[i], cameras[i], p, plane_hypothesis, params);
+    cost_vector[i - 1] = BilateralNccCost<CachedGray>(images[0], cameras[0], images[i], cameras[i],
+                                                      i, p, plane_hypothesis, params, tile);
   }
 }
 
@@ -311,12 +234,13 @@ __device__ void ProjectWorldToCamera(const float3 PointX, const Lens camera, flo
   point.y = (camera.K[3] * tmp.x + camera.K[4] * tmp.y + camera.K[5] * tmp.z) / depth;
 }
 
+template <bool Refinement = false>
 __device__ float GeometricConsistencyCost(const cudaTextureObject_t depth_image,
                                           const Lens ref_camera, const Lens src_camera,
                                           const float4 plane_hypothesis, const int2 p) {
   const float max_cost = 3.0f;
 
-  float depth = DepthFromPlane(ref_camera, plane_hypothesis, p);
+  float depth = DepthFromPlane<Refinement>(ref_camera, plane_hypothesis, p);
   if (!(depth > 0.f) || !isfinite(depth)) return max_cost;
   float3 forward_point = BackprojectToWorld(p.x, p.y, depth, ref_camera);
 
