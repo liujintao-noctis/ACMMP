@@ -12,6 +12,7 @@
 #include "core/reconstruction_internal.h"
 #include "io/config_reader.h"
 #include "io/scene_io.h"
+#include "patchmatch/apd_config.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -23,34 +24,22 @@ struct ReplayOptions {
   bool reverse = false;
 };
 
-bool UsesFusionV2(const Options& o) {
+bool UsesFusionV3(const Options& o) {
   const auto& f = o.fusion;
   return o.fusion_mode == 1 &&
-         (f.min_view_cos > 0 || f.max_depth_grad_rel > 0 || f.high_cost_thresh > 0 ||
-          f.max_free_space_violation_ratio > 0 ||
-          f.weak_tex_max_rel_depth_error > o.max_relative_depth_error || f.prior_completion);
+         (f.subpixel_match || f.max_plane_dist_ratio > 0 || f.max_plane_dist_m > 0 ||
+          f.weak_tex_max_var > 0 || f.robust_3d_fusion || f.decouple_support_dedup ||
+          f.dedup_cell_scale > 0 ||
+          (f.dedup_normal_deg > 0 &&
+           f.dedup_normal_deg != Options::FusionOptions{}.dedup_normal_deg));
 }
 
-// One list keeps YAML names, command-line overrides and replay metadata in sync.
-template <typename Fusion, typename Visitor>
-void FusionFields(Fusion& f, Visitor visit) {
-#define FIELD(name) visit(#name, f.name)
-  FIELD(min_view_cos);
-  FIELD(max_depth_grad_rel);
-  FIELD(edge_min_consistent_views);
-  FIELD(edge_max_cost);
-  FIELD(high_cost_thresh);
-  FIELD(high_cost_min_views);
-  FIELD(max_free_space_violation_ratio);
-  FIELD(weak_tex_max_rel_depth_error);
-  FIELD(weak_tex_max_normal_angle_deg);
-  FIELD(weak_tex_min_views);
-  FIELD(prior_completion);
-  FIELD(prior_min_conf);
-  FIELD(prior_max_rel_depth_error);
-  FIELD(prior_max_normal_angle_deg);
-  FIELD(prior_min_views);
-#undef FIELD
+bool UsesFusionV2(const Options& o) {
+  const auto& f = o.fusion;
+  return o.fusion_mode == 1 && (f.min_view_cos > 0 || f.max_depth_grad_rel > 0 ||
+                                f.high_cost_thresh > 0 || f.max_free_space_violation_ratio > 0 ||
+                                f.weak_tex_max_rel_depth_error > o.max_relative_depth_error ||
+                                f.prior_completion || UsesFusionV3(o));
 }
 
 std::string Flag(std::string field) {
@@ -91,8 +80,7 @@ ReplayOptions ParseArguments(int argc, char** argv) {
     auto path = take("--config");
     io::LoadReconstructionConfig(path, run.options, unused);
     cv::FileStorage file(path, cv::FileStorage::READ);
-    FusionFields(
-        f, [&](const char* key, auto& field) { io::ReadConfigValue(file["fusion"], key, field); });
+    io::ReadFusionConfig(file["fusion"], f);
   }
   if (args.count("--stage") && io::ParseInteger(take("--stage")) != 0)
     throw std::invalid_argument("only the original fusion stage (0) is supported");
@@ -117,7 +105,7 @@ ReplayOptions ParseArguments(int argc, char** argv) {
     run.options.max_relative_depth_error = ParseFloat(take("--max-relative-depth-error"));
   if (args.count("--max-reprojection-error-px"))
     run.options.max_reprojection_error_px = ParseFloat(take("--max-reprojection-error-px"));
-  FusionFields(f, [&](const char* key, auto& field) {
+  io::FusionFields(f, [&](const char* key, auto& field) {
     auto flag = Flag(key);
     if (!args.count(flag)) return;
     using T = std::decay_t<decltype(field)>;
@@ -253,7 +241,8 @@ void WriteFusionSummary(const fs::path& dir, const Options& o, const Statistics&
        << double(stats.points);
   if (!UsesFusionV2(o)) return;
   file << "cost_views" << int(cost_views) << "prior_views" << int(o.fusion.priors.size());
-  FusionFields(o.fusion, [&](const char* key, auto value) { file << key << value; });
+  io::FusionFields(
+      o.fusion, [&](const char* key, auto value) { file << key << value; }, UsesFusionV3(o));
 }
 
 void ReplayFusion(const ReplayOptions& run) {
@@ -262,7 +251,7 @@ void ReplayFusion(const ReplayOptions& run) {
   auto o = run.options;
   const bool load_priors = o.fusion_mode == 1 && o.fusion.prior_completion;
   const bool edge_only = o.fusion_mode == 1 && !run.priors.empty() && !load_priors &&
-                         (o.fusion.max_depth_grad_rel > 0 ||
+                         (o.fusion.subpixel_match || o.fusion.max_depth_grad_rel > 0 ||
                           o.fusion.weak_tex_max_rel_depth_error > o.max_relative_depth_error);
   const size_t budget = size_t(o.host_memory_budget_mb) * 1024 * 1024;
   auto input = load_priors ? io::LoadScene(run.input, o.cpu_threads, run.priors,
@@ -294,8 +283,8 @@ void ReplayFusion(const ReplayOptions& run) {
     input.prior_edges.resize(views.size());
     o.fusion.priors.resize(views.size());
   }
-  // Peak map loading includes worker-local normal copies; the later reduction uses
-  // an occupancy mask, one PLY batch and the resident depth, normal and color.
+  // Peak map loading includes worker-local normal copies. Independent
+  // fusion accounts for its candidate runs and grid after loading the maps.
   size_t pixels = 0, input_bytes = 0, largest = 0, max_sources = 0, max_width = 0;
   size_t worker_bytes = 0;
   for (const auto& v : views) {
@@ -329,6 +318,8 @@ void ReplayFusion(const ReplayOptions& run) {
     map_bytes += 4 * pixels;
     reduce_bytes += 32 * max_width;
   }
+  if (o.fusion_mode == 1 && o.fusion.decouple_support_dedup)
+    reduce_bytes = 65536 * (sizeof(Point) + 27) + (1u << 20);
   if (map_bytes + std::max(load_bytes, reduce_bytes) > budget)
     throw Status{Error::kResource, "map replay exceeds host memory budget", "prepare"};
   std::vector<Frame> frames(views.size());
@@ -388,8 +379,11 @@ void ReplayFusion(const ReplayOptions& run) {
   stats.total_ms = Ms(start);
   writer.Finish(stats);
   WriteFusionSummary(run.output, o, stats, cost_views);
-  std::cout << (UsesFusionV2(o) ? "Weighted v2" : "F0") << " points=" << stats.points
-            << " fusion_ms=" << stats.fusion_ms << " total_ms=" << stats.total_ms << "\n";
+  std::cout << (UsesFusionV3(o)   ? "Weighted v3"
+                : UsesFusionV2(o) ? "Weighted v2"
+                                  : "F0")
+            << " points=" << stats.points << " fusion_ms=" << stats.fusion_ms
+            << " total_ms=" << stats.total_ms << "\n";
 }
 }  // namespace
 
@@ -404,9 +398,12 @@ int main(int argc, char** argv) {
                  "Use --prior-completion 0 for edge masks only.\n"
                  "View counts exclude the reference. Zero disables min-view-cos, "
                  "max-depth-grad-rel, high-cost-thresh, max-free-space-violation-ratio "
-                 "and weak-tex-max-rel-depth-error.\n";
+                 "and weak-tex-max-rel-depth-error.\n"
+                 "Use 0/1 for switches. Plane limits use source depth ratio and/or meters "
+                 "(metric scenes only). Zero disables each cap and the variance gate.\n"
+                 "Decoupled dedup uses one pixel footprint when --dedup-cell-scale is zero.\n";
     Options defaults;
-    FusionFields(defaults.fusion, [](const char* key, auto value) {
+    io::FusionFields(defaults.fusion, [](const char* key, auto value) {
       std::cout << "  " << Flag(key) << " (default " << value << ")\n";
     });
     return argc == 1 ? 1 : 0;

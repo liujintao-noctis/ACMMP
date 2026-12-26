@@ -4,6 +4,42 @@
 #include "io/scene_io.h"
 
 namespace acmmp::io {
+// One list keeps YAML names, command-line overrides and replay metadata in sync.
+template <typename Fusion, typename Visitor>
+void FusionFields(Fusion& f, Visitor visit, bool include_v3 = true) {
+#define FIELD(name) visit(#name, f.name)
+  FIELD(min_view_cos);
+  FIELD(max_depth_grad_rel);
+  FIELD(edge_min_consistent_views);
+  FIELD(edge_max_cost);
+  FIELD(high_cost_thresh);
+  FIELD(high_cost_min_views);
+  FIELD(max_free_space_violation_ratio);
+  FIELD(weak_tex_max_rel_depth_error);
+  FIELD(weak_tex_max_normal_angle_deg);
+  FIELD(weak_tex_min_views);
+  FIELD(prior_completion);
+  FIELD(prior_min_conf);
+  FIELD(prior_max_rel_depth_error);
+  FIELD(prior_max_normal_angle_deg);
+  FIELD(prior_min_views);
+  if (include_v3) {
+    FIELD(subpixel_match);
+    FIELD(max_plane_dist_ratio);
+    FIELD(max_plane_dist_m);
+    FIELD(weak_tex_max_var);
+    FIELD(robust_3d_fusion);
+    FIELD(decouple_support_dedup);
+    FIELD(dedup_cell_scale);
+    FIELD(dedup_normal_deg);
+  }
+#undef FIELD
+}
+
+inline void ReadFusionConfig(cv::FileNode node, Options::FusionOptions& f) {
+  FusionFields(f, [&](const char* key, auto& field) { ReadConfigValue(node, key, field); });
+}
+
 // Keep the reconstruction-only extension separate from the shared replay reader.
 inline void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions& output) {
   LoadReconstructionConfig(path, o, output);
@@ -14,21 +50,6 @@ inline void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions
   ReadConfigValue(mvs, "apd_trigger_cost", o.apd_trigger_cost);
   ReadConfigValue(mvs, "apd_min_conf", o.apd_min_conf);
   ReadConfigValue(mvs, "external_prior_diffuse", o.external_prior_diffuse);
-  const auto fus = file["fusion"];
-  ReadConfigValue(fus, "min_view_cos", o.fusion.min_view_cos);
-  ReadConfigValue(fus, "max_depth_grad_rel", o.fusion.max_depth_grad_rel);
-  ReadConfigValue(fus, "edge_min_consistent_views", o.fusion.edge_min_consistent_views);
-  ReadConfigValue(fus, "edge_max_cost", o.fusion.edge_max_cost);
-  ReadConfigValue(fus, "high_cost_thresh", o.fusion.high_cost_thresh);
-  ReadConfigValue(fus, "high_cost_min_views", o.fusion.high_cost_min_views);
-  ReadConfigValue(fus, "max_free_space_violation_ratio", o.fusion.max_free_space_violation_ratio);
-  ReadConfigValue(fus, "weak_tex_max_rel_depth_error", o.fusion.weak_tex_max_rel_depth_error);
-  ReadConfigValue(fus, "weak_tex_max_normal_angle_deg", o.fusion.weak_tex_max_normal_angle_deg);
-  ReadConfigValue(fus, "weak_tex_min_views", o.fusion.weak_tex_min_views);
-  ReadConfigValue(fus, "prior_completion", o.fusion.prior_completion);
-  ReadConfigValue(fus, "prior_min_conf", o.fusion.prior_min_conf);
-  ReadConfigValue(fus, "prior_max_rel_depth_error", o.fusion.prior_max_rel_depth_error);
-  ReadConfigValue(fus, "prior_max_normal_angle_deg", o.fusion.prior_max_normal_angle_deg);
-  ReadConfigValue(fus, "prior_min_views", o.fusion.prior_min_views);
+  ReadFusionConfig(file["fusion"], o.fusion);
 }
 }  // namespace acmmp::io

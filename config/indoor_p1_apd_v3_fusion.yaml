@@ -1,0 +1,84 @@
+%YAML:1.0
+---
+runtime:
+  device_id: 0
+  cpu_threads: 6
+  gpu_streams: 2
+  gpu_memory_budget_mb: 6144
+  gpu_memory_reserve_mb: 2048
+  host_memory_budget_mb: 6144
+  profile_path: ""
+reconstruction:
+  max_image_size: 1000
+  min_scale_size: 200
+  patch_size: 11
+  radius_increment: 2
+  sigma_spatial: 5.0
+  sigma_color: 3.0
+  top_k: 4
+  patchmatch_iterations: 2
+  geometric_iterations: 2
+  planar_prior: true
+  edge_aware_planar_prior: false
+  low_light_clahe: false
+  use_external_prior: true
+  external_prior_edge_mask: true
+  external_prior_completion: false
+  external_prior_skip_delaunay: true
+  external_prior_weight: 1.00
+  external_prior_low_tex_var: 180.0
+  external_prior_cost_thresh: 0.12
+  external_prior_depth_sigma_rel: 0.05
+  external_prior_angle_sigma_deg: 10.0
+  external_prior_depth_edge_rel: 0.08
+  external_prior_completion_conf: 0.45
+  external_prior_apd: true
+  apd_max_radius: 96
+  apd_num_anchors: 6
+  apd_strong_var: 15.0
+  apd_center_weight: 0.125
+  apd_plane_rel: 0.025
+  apd_taps: 9
+  apd_trigger_cost: 0.10
+  apd_min_conf: 0.20
+  external_prior_diffuse: true
+  random_seed: 42
+fusion:
+  fusion_mode: 1
+  min_consistent_views: 2
+  max_reprojection_error_px: 3.0
+  max_relative_depth_error: 0.013
+  max_normal_angle_deg: 25.0
+  min_free_space_violations: 2
+  free_space_ratio: 0.04
+  min_view_cos: 0.07
+  max_depth_grad_rel: 0.06
+  edge_min_consistent_views: 3
+  edge_max_cost: 0.60
+  high_cost_thresh: 0.0
+  high_cost_min_views: 3
+  max_free_space_violation_ratio: 0.30
+  weak_tex_max_rel_depth_error: 0.018
+  weak_tex_max_normal_angle_deg: 15.0
+  weak_tex_min_views: 3
+  # Weighted v3. Keep the absolute cap off for reconstructions without metric scale.
+  subpixel_match: true
+  max_plane_dist_ratio: 0.008
+  max_plane_dist_m: 0.0
+  weak_tex_max_var: 16.0   # 3x3 luminance standard deviation below 4 gray levels.
+  robust_3d_fusion: true
+  decouple_support_dedup: true
+  dedup_cell_scale: 1.0    # Radius in local pixel footprints.
+  dedup_normal_deg: 35.0
+  prior_completion: false
+  prior_min_conf: 0.40
+  prior_max_rel_depth_error: 0.015
+  prior_max_normal_angle_deg: 12.0
+  prior_min_views: 2
+output:
+  save_depth: true
+  save_normal: true
+  save_cost: true
+  save_point_cloud: true
+  save_intermediate: false
+  save_triangulation: false

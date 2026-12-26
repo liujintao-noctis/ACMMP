@@ -61,7 +61,7 @@ fusion:
   weak_tex_max_rel_depth_error: 0.018
   weak_tex_max_normal_angle_deg: 15.0
   weak_tex_min_views: 3
-  prior_completion: true
+  prior_completion: false
   prior_min_conf: 0.40
   prior_max_rel_depth_error: 0.015
   prior_max_normal_angle_deg: 12.0
