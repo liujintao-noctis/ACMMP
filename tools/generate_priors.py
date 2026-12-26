@@ -405,8 +405,8 @@ def depth_to_normal(depth: np.ndarray, K: np.ndarray) -> np.ndarray:
     return _unit_normals(-float(K[0, 0]) * du, -float(K[1, 1]) * dv, z)
 
 
-def compute_depth_edges(depth: np.ndarray, rel_thresh: float = 0.06) -> np.ndarray:
-    """Mark both sides of 8-connected depth jumps and dilate by one pixel."""
+def compute_depth_edges(depth: np.ndarray, rel_thresh: float = 0.06, dilate: bool = True) -> np.ndarray:
+    """Mark both sides of 8-connected depth jumps and optionally dilate by one pixel."""
     d = np.asarray(depth, dtype=np.float32)
     valid = (d > 0) & np.isfinite(d)
     # A jump to *any* neighbor is equivalent to a jump to the min or max.
@@ -414,7 +414,8 @@ def compute_depth_edges(depth: np.ndarray, rel_thresh: float = 0.06) -> np.ndarr
     hi = cv2.dilate(np.where(valid, d, 0), None)
     jump = ((d - lo > rel_thresh * np.maximum(lo, 1e-4)) |
             (hi - d > rel_thresh * np.maximum(d, 1e-4)))
-    return cv2.dilate((valid & jump).astype(np.uint8) * 255, None)
+    mask = (valid & jump).astype(np.uint8) * 255
+    return cv2.dilate(mask, None) if dilate else mask
 
 
 def resize_edges(edge, size):
@@ -748,7 +749,7 @@ def _post_da3(view, pairs, args, sparse, combined):
         native = depths[0].shape[::-1]
         model_depth = raw if native == view.size else _merge(depths, native)
         if native != view.size:
-            edge = cv2.max(edge, resize_edges(compute_depth_edges(model_depth), view.size))
+            edge = cv2.max(edge, resize_edges(compute_depth_edges(model_depth, rel_thresh=0.08, dilate=False), view.size))
     stats["edge_ratio"] = round(float(np.count_nonzero(edge) / edge.size), 4)
     write_dmb(args.out / f"{view.vid:08d}_depth.dmb", d)
     if not combined or args.also_save_da3_dir:
@@ -784,7 +785,10 @@ def _finish_conf(view, saved, limits, args):
 
 def _post_moge(view, d, args, sparse, saved, limits):
     normal = _model_normals(d, view)
-    edge = resize_edges(compute_depth_edges(d), view.size)
+    if d.shape[::-1] != view.size:
+        edge = resize_edges(compute_depth_edges(d, rel_thresh=0.08, dilate=False), view.size)
+    else:
+        edge = compute_depth_edges(d)
     if saved is not None:
         stats = _finish_conf(view, saved, limits, args)
         if args.also_save_da3_dir:
