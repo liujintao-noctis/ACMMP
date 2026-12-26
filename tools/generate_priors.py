@@ -104,20 +104,126 @@ def load_sparse_csv(scene_dir: Path) -> dict[int, tuple[np.ndarray, np.ndarray, 
     return out
 
 
+def _read_colmap_view_map(scene_dir: Path) -> tuple[dict[int, int], dict[str, int]]:
+    colmap_to_vid: dict[int, int] = {}
+    name_to_vid: dict[str, int] = {}
+    mapping_csv = scene_dir / "selection" / "mapping.csv"
+    if mapping_csv.is_file():
+        with mapping_csv.open() as f:
+            for r in csv.DictReader(f):
+                if r.get("output_id", "") != "":
+                    vid = int(r["output_id"])
+                    colmap_to_vid[int(r["colmap_id"])] = vid
+                    if r.get("name"):
+                        name_to_vid[Path(r["name"]).name] = vid
+    scene_json = scene_dir / "scene.json"
+    if scene_json.is_file():
+        try:
+            entries = json.loads(scene_json.read_text())
+            if isinstance(entries, list):
+                for item in entries:
+                    if "id" in item and "name" in item:
+                        name_to_vid.setdefault(Path(item["name"]).name, int(item["id"]))
+        except Exception:
+            pass
+    return colmap_to_vid, name_to_vid
+
+
+def _load_colmap_sparse_txt(
+    colmap_dir: Path,
+    view_set: set[int],
+    colmap_to_vid: dict[int, int],
+    name_to_vid: dict[str, int],
+) -> dict[int, tuple]:
+    cam_sizes: dict[int, tuple[int, int]] = {}
+    cam_txt = colmap_dir / "cameras.txt"
+    if cam_txt.is_file():
+        with cam_txt.open() as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                p = s.split()
+                cam_sizes[int(p[0])] = (int(p[2]), int(p[3]))
+
+    pts3d: dict[int, tuple[float, float, float]] = {}
+    with (colmap_dir / "points3D.txt").open() as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            p = s.split()
+            if len(p) < 8:
+                continue
+            err = float(p[7])
+            tlen = (len(p) - 8) // 2
+            if err <= 2.0 and tlen >= 3:
+                pts3d[int(p[0])] = (float(p[1]), float(p[2]), float(p[3]))
+    if not pts3d:
+        return {}
+
+    ids = np.array(sorted(pts3d), dtype=np.int64)
+    xyz = np.array([pts3d[int(i)] for i in ids], dtype=np.float64)
+    del pts3d
+
+    out: dict[int, tuple] = {}
+    with (colmap_dir / "images.txt").open() as f:
+        lines = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+    for idx_line in range(0, len(lines) - 1, 2):
+        hdr = lines[idx_line].split()
+        if len(hdr) < 10:
+            continue
+        img_id = int(hdr[0])
+        qw, qx, qy, qz = map(float, hdr[1:5])
+        tz = float(hdr[7])
+        cam_id = int(hdr[8])
+        img_name = Path(" ".join(hdr[9:])).name
+        vid = colmap_to_vid.get(img_id)
+        if vid is None:
+            vid = name_to_vid.get(img_name)
+        if vid is None or vid not in view_set:
+            continue
+        obs_tokens = lines[idx_line + 1].split()
+        if len(obs_tokens) < 60:
+            continue
+        arr = np.fromiter((float(t) for t in obs_tokens), dtype=np.float64)
+        arr = arr[: (len(arr) // 3) * 3].reshape(-1, 3)
+        p3d = arr[:, 2].astype(np.int64)
+        keep = p3d >= 0
+        if keep.sum() < 20:
+            continue
+        p3d = p3d[keep]
+        uv = arr[keep, :2]
+        pos = np.searchsorted(ids, p3d).clip(max=len(ids) - 1)
+        valid = ids[pos] == p3d
+        if valid.sum() < 20:
+            continue
+        rz = np.array([2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)])
+        z = xyz[pos[valid]] @ rz + tz
+        front = z > 0
+        if front.sum() >= 20:
+            u = uv[valid, 0][front] - 0.5
+            v = uv[valid, 1][front] - 0.5
+            if cam_id in cam_sizes:
+                out[vid] = (u, v, z[front], cam_sizes[cam_id])
+            else:
+                out[vid] = (u, v, z[front])
+    return out
+
+
 def load_colmap_sparse(
     scene_dir: Path, colmap_dir: Path | None, view_ids: list[int]
-) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    if colmap_dir is None or not (colmap_dir / "points3D.bin").is_file():
+) -> dict[int, tuple]:
+    if colmap_dir is None:
         return {}
-    # Use mapping.csv inside acmmp_scene/selection/ if present
-    mapping_csv = scene_dir / "selection" / "mapping.csv"
-    if not mapping_csv.is_file():
+    colmap_to_vid, name_to_vid = _read_colmap_view_map(scene_dir)
+    if not colmap_to_vid and not name_to_vid:
         return {}
-    colmap_to_vid: dict[int, int] = {}
-    with mapping_csv.open() as f:
-        for r in csv.DictReader(f):
-            if r.get("output_id", "") != "":
-                colmap_to_vid[int(r["colmap_id"])] = int(r["output_id"])
+    view_set = set(view_ids)
+    if not (colmap_dir / "points3D.bin").is_file():
+        if (colmap_dir / "points3D.txt").is_file() and (colmap_dir / "images.txt").is_file():
+            return _load_colmap_sparse_txt(colmap_dir, view_set, colmap_to_vid, name_to_vid)
+        return {}
     # Minimal COLMAP binary reader (no external dep)
     def read_next(fid, n, fmt):
         return struct.unpack("<" + fmt, fid.read(n))
@@ -143,16 +249,21 @@ def load_colmap_sparse(
         ni = read_next(fid, 8, "Q")[0]
         for _ in range(ni):
             img_id, qw, qx, qy, qz, tx, ty, tz, _cam_id = read_next(fid, 64, "idddddddi")
+            name_bytes = bytearray()
             while True:
                 ch = fid.read(1)
                 if ch == b"\x00":
                     break
                 if not ch:
                     raise ValueError("Truncated COLMAP image name")
+                name_bytes.extend(ch)
+            img_name = Path(name_bytes.decode("utf-8", errors="ignore")).name
             n2d = read_next(fid, 8, "Q")[0]
             raw = fid.read(24 * n2d)
             vid = colmap_to_vid.get(img_id)
-            if vid is None or vid not in view_ids:
+            if vid is None:
+                vid = name_to_vid.get(img_name)
+            if vid is None or vid not in view_set:
                 continue
             records = np.frombuffer(raw, dtype=[("u", "<f8"), ("v", "<f8"), ("id", "<u8")],
                                     count=n2d)
@@ -503,11 +614,15 @@ def align_depth(raw, view, obs, args):
     if obs is None:
         obs = load_anchor_fallback(args.master_run, view.vid, *view.original)
     if obs is not None:
-        u, v, z = obs
+        if len(obs) == 4:
+            u, v, z, src_size = obs
+        else:
+            u, v, z = obs
+            src_size = view.original
         w, h = view.size
         # Match the original nearest-pixel sparse metric, after scaling centers.
-        x = (u + 0.5) * w / view.original[0] - 0.5
-        y = (v + 0.5) * h / view.original[1] - 0.5
+        x = (u + 0.5) * w / src_size[0] - 0.5
+        y = (v + 0.5) * h / src_size[1] - 0.5
         finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
         i = np.where(finite, x, 0).round().clip(0, w - 1).astype(np.int32)
         j = np.where(finite, y, 0).round().clip(0, h - 1).astype(np.int32)
