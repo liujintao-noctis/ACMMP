@@ -117,6 +117,29 @@ struct Options {
   float apd_trigger_cost = 0.18f;       // Minimum center NCC cost for compact APD.
   float apd_min_conf = 0.35f;           // Minimum prior confidence of a donor.
   bool external_prior_diffuse = false;  // Edge-locked plane proposals after the photo pass.
+
+  // Optional weighted fusion (mode 1) refinements. View counts exclude the reference.
+  struct FusionOptions {
+    float min_view_cos = 0.f;        // Zero disables incidence filtering.
+    float max_depth_grad_rel = 0.f;  // Zero disables the strict-pass edge guard.
+    int edge_min_consistent_views = 3;
+    float edge_max_cost = 0.25f;
+    float high_cost_thresh = 0.f;  // Zero disables cost-adaptive support.
+    int high_cost_min_views = 3;
+    // Zero preserves the original absolute + support-count free-space rule.
+    float max_free_space_violation_ratio = 0.f;
+    float weak_tex_max_rel_depth_error = 0.f;  // Zero disables relaxed fusion.
+    float weak_tex_max_normal_angle_deg = 15.f;
+    int weak_tex_min_views = 3;
+    bool prior_completion = false;
+    float prior_min_conf = 0.40f;
+    float prior_max_rel_depth_error = 0.015f;
+    float prior_max_normal_angle_deg = 12.f;
+    int prior_min_views = 2;
+    // Optional borrowed priors in frame order, aligned to the final depth maps.
+    // Camera-space normals, confidence and edges are required for completion.
+    std::vector<PriorView> priors;
+  } fusion;
 };
 
 struct ViewStatistics {
