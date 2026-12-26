@@ -1,8 +1,11 @@
 #include "io/scene_io.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iomanip>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <sstream>
 
 #include "io/config_reader.h"
@@ -15,6 +18,60 @@ std::string Id(uint32_t id) {
   std::ostringstream s;
   s << std::setw(8) << std::setfill('0') << id;
   return s.str();
+}
+cv::Mat ReadPriorDmb(const fs::path& path, uint32_t w, uint32_t h, uint32_t channels) {
+  std::ifstream file(path, std::ios::binary);
+  uint32_t header[4];
+  size_t bytes = size_t(w) * h * sizeof(float) * channels;
+  if (!file.read(reinterpret_cast<char*>(header), sizeof header) || header[0] != 1 ||
+      header[1] != h || header[2] != w || header[3] != channels ||
+      fs::file_size(path) != sizeof header + bytes)
+    throw std::runtime_error("invalid prior map header or length: " + path.string());
+  cv::Mat m(h, w, CV_MAKETYPE(CV_32F, channels));
+  if (!file.read(reinterpret_cast<char*>(m.data), std::streamsize(bytes)))
+    throw std::runtime_error("unreadable prior map: " + path.string());
+  return m;
+}
+cv::Mat DownsamplePriorFloat(const cv::Mat& src, uint32_t tw, uint32_t th) {
+  const int sw = src.cols, sh = src.rows, ch = src.channels();
+  cv::Mat dst(int(th), int(tw), src.type());
+  const float sx = float(sw) / tw, sy = float(sh) / th;
+  for (uint32_t y = 0; y < th; ++y) {
+    const int src_y = std::clamp(int((y + 0.5f) * sy), 0, sh - 1);
+    const float* srow = src.ptr<float>(src_y);
+    float* drow = dst.ptr<float>(int(y));
+    for (uint32_t x = 0; x < tw; ++x) {
+      const int src_x = std::clamp(int((x + 0.5f) * sx), 0, sw - 1);
+      std::memcpy(drow + size_t(x) * ch, srow + size_t(src_x) * ch, sizeof(float) * ch);
+    }
+  }
+  return dst;
+}
+cv::Mat DownsamplePriorEdge(const cv::Mat& src, uint32_t tw, uint32_t th) {
+  const int sw = src.cols, sh = src.rows;
+  cv::Mat dst(int(th), int(tw), CV_8UC1, cv::Scalar(0));
+  const float sx = float(sw) / tw, sy = float(sh) / th;
+  for (uint32_t y = 0; y < th; ++y) {
+    const int y0 = std::clamp(int(std::floor(y * sy)), 0, sh - 1);
+    const int y1 = std::clamp(int(std::ceil((y + 1) * sy)) - 1, y0, sh - 1);
+    uint8_t* drow = dst.ptr<uint8_t>(int(y));
+    for (uint32_t x = 0; x < tw; ++x) {
+      const int x0 = std::clamp(int(std::floor(x * sx)), 0, sw - 1);
+      const int x1 = std::clamp(int(std::ceil((x + 1) * sx)) - 1, x0, sw - 1);
+      uint8_t e = 0;
+      for (int ey = y0; ey <= y1 && !e; ++ey) {
+        const uint8_t* srow = src.ptr<uint8_t>(ey);
+        for (int ex = x0; ex <= x1; ++ex) {
+          if (srow[ex]) {
+            e = 255;
+            break;
+          }
+        }
+      }
+      drow[x] = e;
+    }
+  }
+  return dst;
 }
 }  // namespace
 Scene ReadViewPairs(const fs::path& path) {
@@ -35,11 +92,18 @@ Scene ReadViewPairs(const fs::path& path) {
   }
   return result;
 }
-SceneInput LoadScene(const fs::path& path, int threads) {
+SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_dir, int max_edge) {
   SceneInput result;
   result.scene = ReadViewPairs(path / "pair.txt");
   int n = int(result.scene.views.size());
   result.pixels.resize(n);
+  const bool load_priors = !priors_dir.empty();
+  if (load_priors) {
+    result.prior_depths.resize(n);
+    result.prior_normals.resize(n);
+    result.prior_confs.resize(n);
+    result.prior_edges.resize(n);
+  }
   detail::ThreadPool pool(std::min(n, threads));
   pool.For(n, [&](int i) {
     auto& v = result.scene.views[i];
@@ -63,9 +127,58 @@ SceneInput LoadScene(const fs::path& path, int threads) {
     auto& m = result.pixels[i];
     m = cv::imread(file.string(), cv::IMREAD_COLOR);
     if (m.empty()) throw std::runtime_error("failed to decode " + file.string());
-    c.width = m.cols;
-    c.height = m.rows;
+    const uint32_t orig_w = uint32_t(m.cols), orig_h = uint32_t(m.rows);
+    c.width = orig_w;
+    c.height = orig_h;
+    const uint32_t native_edge = std::max(orig_w, orig_h);
+    const bool shrink = max_edge > 0 && uint32_t(max_edge) < native_edge;
+    if (shrink) {
+      const double s = double(max_edge) / native_edge;
+      auto scale_axis = [&](uint32_t& n, int f, int center) {
+        const uint32_t out = uint32_t(std::max(1, int(std::round(n * s))));
+        const double ratio = double(out) / n;
+        c.intrinsic[f] *= ratio;
+        c.intrinsic[center] = (c.intrinsic[center] + .5) * ratio - .5;
+        n = out;
+      };
+      scale_axis(c.width, 0, 2);
+      scale_axis(c.height, 4, 5);
+      cv::Mat resized;
+      cv::resize(m, resized, cv::Size(int(c.width), int(c.height)));
+      m = std::move(resized);
+    }
     v.image = {m.data, c.width, c.height, uint32_t(m.step), PixelFormat::kBgr8};
+    if (load_priors) {
+      auto depth_path = priors_dir / (name + "_depth.dmb");
+      if (fs::is_regular_file(depth_path)) {
+        cv::Mat depth = ReadPriorDmb(depth_path, orig_w, orig_h, 1);
+        result.prior_depths[i] = shrink ? DownsamplePriorFloat(depth, c.width, c.height) : depth;
+        v.prior.depth = result.prior_depths[i].ptr<float>();
+        v.prior.width = c.width;
+        v.prior.height = c.height;
+        auto normal_path = priors_dir / (name + "_normal.dmb");
+        if (fs::is_regular_file(normal_path)) {
+          cv::Mat normal = ReadPriorDmb(normal_path, orig_w, orig_h, 3);
+          result.prior_normals[i] =
+              shrink ? DownsamplePriorFloat(normal, c.width, c.height) : normal;
+          v.prior.normal = result.prior_normals[i].ptr<float>();
+        }
+        auto conf_path = priors_dir / (name + "_conf.dmb");
+        if (fs::is_regular_file(conf_path)) {
+          cv::Mat conf = ReadPriorDmb(conf_path, orig_w, orig_h, 1);
+          result.prior_confs[i] = shrink ? DownsamplePriorFloat(conf, c.width, c.height) : conf;
+          v.prior.confidence = result.prior_confs[i].ptr<float>();
+        }
+        auto edge_path = priors_dir / (name + "_edge.png");
+        if (fs::is_regular_file(edge_path)) {
+          cv::Mat edge = cv::imread(edge_path.string(), cv::IMREAD_GRAYSCALE);
+          if (edge.empty() || uint32_t(edge.cols) != orig_w || uint32_t(edge.rows) != orig_h)
+            throw std::runtime_error("invalid prior edge map: " + edge_path.string());
+          result.prior_edges[i] = shrink ? DownsamplePriorEdge(edge, c.width, c.height) : edge;
+          v.prior.edge = result.prior_edges[i].ptr<uint8_t>();
+        }
+      }
+    }
   });
   return result;
 }
@@ -92,6 +205,29 @@ void LoadReconstructionConfig(const fs::path& path, Options& o, OutputOptions& f
   FIELD(mvs, geometric_iterations);
   FIELD(mvs, planar_prior);
   FIELD(mvs, random_seed);
+  FIELD(mvs, edge_aware_planar_prior);
+  FIELD(mvs, planar_max_normal_angle_deg);
+  FIELD(mvs, planar_max_plane_residual_rel);
+  FIELD(mvs, planar_max_edge_grad);
+  FIELD(mvs, low_light_clahe);
+  FIELD(mvs, low_light_clahe_clip);
+  FIELD(mvs, use_external_prior);
+  FIELD(mvs, external_prior_edge_mask);
+  FIELD(mvs, external_prior_completion);
+  FIELD(mvs, external_prior_skip_delaunay);
+  FIELD(mvs, external_prior_weight);
+  FIELD(mvs, external_prior_low_tex_var);
+  FIELD(mvs, external_prior_cost_thresh);
+  FIELD(mvs, external_prior_depth_sigma_rel);
+  FIELD(mvs, external_prior_angle_sigma_deg);
+  FIELD(mvs, external_prior_depth_edge_rel);
+  FIELD(mvs, external_prior_completion_conf);
+  FIELD(mvs, external_prior_apd);
+  FIELD(mvs, apd_max_radius);
+  FIELD(mvs, apd_num_anchors);
+  FIELD(mvs, apd_strong_var);
+  FIELD(mvs, apd_center_weight);
+  FIELD(mvs, apd_plane_rel);
   // Do not silently interpret a retired experimental configuration as plain fusion.
   int legacy_stage = 0;
   ReadConfigValue(fusion, "fusion_stage", legacy_stage);
@@ -100,6 +236,10 @@ void LoadReconstructionConfig(const fs::path& path, Options& o, OutputOptions& f
   FIELD(fusion, min_consistent_views);
   FIELD(fusion, max_reprojection_error_px);
   FIELD(fusion, max_relative_depth_error);
+  FIELD(fusion, fusion_mode);
+  FIELD(fusion, max_normal_angle_deg);
+  FIELD(fusion, min_free_space_violations);
+  FIELD(fusion, free_space_ratio);
 #undef FIELD
   auto output = file["output"];
   ReadConfigValue(output, "save_depth", flags.save_depth);

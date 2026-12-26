@@ -47,6 +47,13 @@ ReplayOptions ParseArguments(int argc, char** argv) {
   if (args.count("--host-memory-mb"))
     run.options.host_memory_budget_mb = io::ParseInteger(take("--host-memory-mb"));
   if (args.count("--reverse")) run.reverse = io::ParseFlag(take("--reverse"));
+  if (args.count("--fusion-mode")) run.options.fusion_mode = io::ParseInteger(take("--fusion-mode"));
+  if (args.count("--max-normal-angle"))
+    run.options.max_normal_angle_deg = std::stof(take("--max-normal-angle"));
+  if (args.count("--free-space-violations"))
+    run.options.min_free_space_violations = io::ParseInteger(take("--free-space-violations"));
+  if (args.count("--free-space-ratio"))
+    run.options.free_space_ratio = std::stof(take("--free-space-ratio"));
   if (!args.empty()) throw std::invalid_argument(args.begin()->first);
   detail::ValidateOptions(run.options);
   if (!run.options.cpu_threads) run.options.cpu_threads = 4;
@@ -101,9 +108,12 @@ void ValidateCachedCameras(const fs::path& dir, Scene& scene) {
 void WriteFusionSummary(const fs::path& dir, const Options& o, const Statistics& stats) {
   cv::FileStorage file((dir / "fusion.json").string(), cv::FileStorage::WRITE);
   if (!file.isOpened()) throw std::runtime_error("cannot write fusion report");
-  file << "min_consistent_views" << o.min_consistent_views << "max_reprojection_error_px"
-       << o.max_reprojection_error_px << "max_relative_depth_error" << o.max_relative_depth_error
-       << "input_valid" << double(stats.valid_pixels) << "emitted" << double(stats.points);
+  file << "fusion_mode" << o.fusion_mode << "max_normal_angle_deg" << o.max_normal_angle_deg
+       << "min_free_space_violations" << o.min_free_space_violations << "free_space_ratio"
+       << o.free_space_ratio << "min_consistent_views" << o.min_consistent_views
+       << "max_reprojection_error_px" << o.max_reprojection_error_px << "max_relative_depth_error"
+       << o.max_relative_depth_error << "input_valid" << double(stats.valid_pixels) << "emitted"
+       << double(stats.points);
 }
 
 void ReplayFusion(const ReplayOptions& run) {
@@ -168,6 +178,8 @@ void ReplayFusion(const ReplayOptions& run) {
     auto& m = maps[i];
     m.depth = ReadCachedMap(dir / "depths_geom.dmb", v.camera, 1);
     auto normals = ReadCachedMap(dir / "normals.dmb", v.camera, 3);
+    if (fs::is_regular_file(dir / "costs.dmb"))
+      m.cost = ReadCachedMap(dir / "costs.dmb", v.camera, 1);
     m.packed.create(m.depth.size(), CV_32FC4);
     for (size_t q = 0; q < m.depth.total(); ++q) {
       float z = m.depth.ptr<float>()[q];
@@ -201,7 +213,9 @@ void ReplayFusion(const ReplayOptions& run) {
 int main(int argc, char** argv) {
   if (argc == 1 || std::string(argv[1]) == "--help") {
     std::cout << "acmmp_replay_fusion --input DIR --maps DIR --output NEW_DIR "
-                 "[--cpu-threads N] [--host-memory-mb MB] [--config YAML] [--reverse 1]\n";
+                 "[--cpu-threads N] [--host-memory-mb MB] [--config YAML] [--reverse 1] "
+                 "[--fusion-mode 0|1] [--max-normal-angle DEG] [--free-space-violations N] "
+                 "[--free-space-ratio F]\n";
     return argc == 1 ? 1 : 0;
   }
   try {

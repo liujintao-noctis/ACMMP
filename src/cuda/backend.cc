@@ -54,32 +54,49 @@ struct Workspace {
   Event begin, inputs, upsampled, kernels, done;
   Allocation<Inputs> device;
   Allocation<Inputs, true> host;
-  Allocation<float4> plane, snapshot, prior, reference;
+  Allocation<float4> plane, snapshot, prior, reference, ext_prior, ext_meta;
   Allocation<float> cost, previous, snapshot_cost;
   Allocation<UniformState> rng;
   Allocation<unsigned> mask, selected;
+  Allocation<short2> apd_anchors;
   Allocation<float, true> transfers;
   std::vector<Texture*> leases;
   size_t pixels = 0, view_index = 0;
+  bool has_ext = false, has_apd = false;
   Pass pass{};
-  explicit Workspace(size_t n, int views)
+  explicit Workspace(size_t n, int views, bool use_ext, bool use_apd, int apd_k)
       : device(1),
         host(1),
         plane(n),
         snapshot(n),
         prior(n),
         reference(n),
+        ext_prior(use_ext ? n : 1),
+        ext_meta(use_ext ? n : 1),
         cost(n),
         previous(n),
         snapshot_cost(n),
         rng(n),
         mask(n),
         selected(n),
-        transfers(n * (10 + 2 * views)) {}
+        apd_anchors(use_ext && use_apd ? n * size_t(apd_k) : 1),
+        transfers(n * ((use_ext ? 18 : 10) + 2 * views)),
+        has_ext(use_ext),
+        has_apd(use_ext && use_apd) {}
   ~Workspace() { cudaStreamSynchronize(stream.id); }
   Buffers buffers() {
-    return {plane.ptr,         snapshot.ptr, prior.ptr,    cost.ptr, previous.ptr,
-            snapshot_cost.ptr, rng.ptr,      selected.ptr, mask.ptr};
+    return {plane.ptr,
+            snapshot.ptr,
+            prior.ptr,
+            has_ext ? ext_prior.ptr : nullptr,
+            has_ext ? ext_meta.ptr : nullptr,
+            cost.ptr,
+            previous.ptr,
+            snapshot_cost.ptr,
+            rng.ptr,
+            selected.ptr,
+            mask.ptr,
+            has_apd ? apd_anchors.ptr : nullptr};
   }
 };
 
@@ -152,7 +169,8 @@ class Engine final : public Backend {
       : options_(o), stats_(stats), launch_(launch), capacity_(size_t(width) * height) {
     tex_limit_ = plan.texture_limit;
     for (int i = 0; i < plan.streams; i++)
-      slots_.push_back(std::make_unique<Workspace>(capacity_, views));
+      slots_.push_back(std::make_unique<Workspace>(capacity_, views, o.use_external_prior,
+                                                   o.external_prior_apd, o.apd_num_anchors));
     texture_bytes_ = plan.texture;
     workspace_bytes_ = plan.streams * plan.workspace;
   }
@@ -176,7 +194,7 @@ class Engine final : public Backend {
     const auto& ref = job.lenses[0];
     size_t n = w.pixels = size_t(ref.width) * ref.height;
     float* transfer = w.transfers.ptr;
-    float* staged = transfer + 10 * capacity_;
+    float* staged = transfer + (w.has_ext ? 18 : 10) * capacity_;
     w.begin.Record(s);
     auto* inputs = w.host.ptr;
     *inputs = {};
@@ -202,6 +220,11 @@ class Engine final : public Backend {
         upload(b.prior, job.prior->planes.data(), 4 * n);
         upload(b.mask, job.prior->mask.data(), n);
       }
+      const bool use_ext = o.use_external_prior && w.has_ext && job.ext_prior && job.ext_meta;
+      if (use_ext) {
+        upload(b.ext_prior, job.ext_prior, 4 * n);
+        upload(b.ext_meta, job.ext_meta, 4 * n);
+      }
       unsigned long long seed = o.random_seed;
       for (unsigned x : {job.id, unsigned(job.level), unsigned(job.round), unsigned(job.pass)})
         seed = (seed ^ x) * 0x9e3779b97f4a7c15ULL;
@@ -218,10 +241,30 @@ class Engine final : public Backend {
                               job.level > 0 && job.pass != Pass::Geometry,
                               seed,
                               w.reference.ptr,
-                              d->pairs};
+                              d->pairs,
+                              use_ext,
+                              o.external_prior_edge_mask,
+                              o.external_prior_completion,
+                              o.external_prior_weight,
+                              o.external_prior_low_tex_var,
+                              o.external_prior_cost_thresh,
+                              o.external_prior_depth_sigma_rel,
+                              o.external_prior_angle_sigma_deg * 0.017453292519943295f,
+                              o.external_prior_depth_edge_rel,
+                              o.external_prior_completion_conf,
+                              use_ext ? b.ext_prior : nullptr,
+                              use_ext ? b.ext_meta : nullptr,
+                              use_ext && o.external_prior_apd && w.has_apd,
+                              o.apd_max_radius,
+                              o.apd_num_anchors,
+                              o.apd_strong_var,
+                              o.apd_center_weight,
+                              o.apd_plane_rel,
+                              (use_ext && o.external_prior_apd && w.has_apd) ? b.apd_anchors
+                                                                             : nullptr};
       w.inputs.Record(s);
       const bool reject_unsupported = job.final_level && job.round == o.geometric_iterations &&
-                                      (job.pass != Pass::Photo || !o.planar_prior);
+                                      (job.pass != Pass::Photo || !job.run_delaunay);
       LaunchPatchMatch(d, b, params, job, o.patchmatch_iterations, upsample, reject_unsupported,
                        launch_, s, w.upsampled.id);
       w.kernels.Record(s);

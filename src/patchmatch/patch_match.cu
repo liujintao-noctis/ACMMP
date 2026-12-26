@@ -6,10 +6,10 @@ namespace acmmp::detail {
 namespace {
 constexpr CudaTile kFullTile{16, 16};
 
-template <int Capacity, bool CachedGray = false>
+template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, bool UseApd = false>
 bool CanLaunchUpdate(const Device& device, int width, int height, CudaTile tile,
                      size_t shared_bytes = 0) {
-  const auto kernel = UpdatePlanes<Capacity, CachedGray>;
+  const auto kernel = UpdatePlanes<Capacity, CachedGray, UseExtPrior, UseApd>;
   cudaFuncAttributes attributes{};
   CUDA_TRY(cudaFuncGetAttributes(&attributes, kernel));
   if (tile.Threads() > attributes.maxThreadsPerBlock ||
@@ -43,14 +43,19 @@ UpdateLaunch PlanPatchMatchLaunch(const Device& device, const Options& options, 
 
   UpdateLaunch result{tile};
   // Use the validated layout on SM61 unless a matching profile chooses a path.
+  // Also cache gray + ext_z + ext_edge in shared memory when external priors are enabled.
   const bool use_shared_gray =
       preferred.shared_gray.value_or(device.major == 6 && device.minor == 1);
   if (use_shared_gray && tile.width % 2 == 0 && min_sources <= 8 &&
       options.patch_size == kSharedPatchSize && options.radius_increment == kSharedPatchIncrement) {
-    const size_t bytes = ReferenceTileBytes(tile);
-    if (CanLaunchUpdate<8, true>(device, width, height, tile, bytes)) {
-      result.reference_shared_bytes = bytes;
-    }
+    const size_t bytes =
+        options.use_external_prior ? ReferenceTileExtBytes(tile) : ReferenceTileBytes(tile);
+    const bool ok = options.use_external_prior
+                        ? (options.external_prior_apd
+                               ? CanLaunchUpdate<8, true, true, true>(device, width, height, tile, bytes)
+                               : CanLaunchUpdate<8, true, true, false>(device, width, height, tile, bytes))
+                        : CanLaunchUpdate<8, true, false, false>(device, width, height, tile, bytes);
+    if (ok) result.reference_shared_bytes = bytes;
   }
   return result;
 }
@@ -74,6 +79,10 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
   CUDA_TRY(cudaGetLastError());
   ComputeReferencePatchStats<<<grid, block, 0, s>>>(d, params);
   CUDA_TRY(cudaGetLastError());
+  if (params.use_ext_prior && params.ext_apd && b.apd_anchors) {
+    BuildApdAnchors<<<grid, block, 0, s>>>(d, b, params);
+    CUDA_TRY(cudaGetLastError());
+  }
   if (params.num_images <= 9)
     InitializePlanes<8><<<grid, block, 0, s>>>(d, b, params, job.initial != nullptr);
   else
@@ -86,13 +95,39 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
           cudaMemcpyAsync(b.snapshot, b.planes, n * sizeof(float4), cudaMemcpyDeviceToDevice, s));
       CUDA_TRY(
           cudaMemcpyAsync(b.snapshot_cost, b.cost, n * sizeof(float), cudaMemcpyDeviceToDevice, s));
-      if (params.num_images <= 9 && update.reference_shared_bytes)
-        UpdatePlanes<8, true><<<update_grid, update_block, update.reference_shared_bytes, s>>>(
-            d, b, params, it, color);
+      if (params.use_ext_prior) {
+        if (params.ext_apd) {
+          if (params.num_images <= 9 && update.reference_shared_bytes)
+            UpdatePlanes<8, true, true, true>
+                <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
+                                                                                   color);
+          else if (params.num_images <= 9)
+            UpdatePlanes<8, false, true, true><<<update_grid, update_block, 0, s>>>(d, b, params, it,
+                                                                                    color);
+          else
+            UpdatePlanes<32, false, true, true><<<update_grid, update_block, 0, s>>>(d, b, params,
+                                                                                     it, color);
+        } else if (params.num_images <= 9 && update.reference_shared_bytes) {
+          UpdatePlanes<8, true, true, false>
+              <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
+                                                                                 color);
+        } else if (params.num_images <= 9) {
+          UpdatePlanes<8, false, true, false><<<update_grid, update_block, 0, s>>>(d, b, params, it,
+                                                                                   color);
+        } else {
+          UpdatePlanes<32, false, true, false><<<update_grid, update_block, 0, s>>>(d, b, params,
+                                                                                    it, color);
+        }
+      } else if (params.num_images <= 9 && update.reference_shared_bytes)
+        UpdatePlanes<8, true, false, false>
+            <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
+                                                                               color);
       else if (params.num_images <= 9)
-        UpdatePlanes<8><<<update_grid, update_block, 0, s>>>(d, b, params, it, color);
+        UpdatePlanes<8, false, false, false><<<update_grid, update_block, 0, s>>>(d, b, params, it,
+                                                                                  color);
       else
-        UpdatePlanes<32><<<update_grid, update_block, 0, s>>>(d, b, params, it, color);
+        UpdatePlanes<32, false, false, false><<<update_grid, update_block, 0, s>>>(d, b, params, it,
+                                                                                   color);
       CUDA_TRY(cudaGetLastError());
     }
   }
@@ -103,7 +138,7 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
     CUDA_TRY(cudaGetLastError());
   }
   if (reject_unsupported) {
-    RejectUnsupported<<<(n + 255) / 256, 256, 0, s>>>(b, n);
+    RejectUnsupported<<<(n + 255) / 256, 256, 0, s>>>(d, b, params, n);
     CUDA_TRY(cudaGetLastError());
   }
 }

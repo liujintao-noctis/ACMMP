@@ -48,8 +48,18 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
   auto* state = &rng;
   curand_init(p.seed + 0x9e3779b97f4a7c15ULL * static_cast<unsigned>(i), 0, 0, state);
   float4 f;
-  if (!initial || !(b.planes[i].w > 0) ||
-      !isfinite(b.planes[i].x + b.planes[i].y + b.planes[i].z)) {
+  const bool have_ext = p.use_ext_prior && b.ext_meta != nullptr && b.ext_meta[i].x > 0.05f &&
+                        b.ext_meta[i].z >= p.depth_min && b.ext_meta[i].z <= p.depth_max;
+  const bool weak_prev = !initial || !(b.planes[i].w > 0) ||
+                         !isfinite(b.planes[i].x + b.planes[i].y + b.planes[i].z);
+  const bool prefer_ext = have_ext && (weak_prev || b.cost[i] > p.ext_cost_thresh);
+  if (prefer_ext) {
+    // Seed coherently from the aligned foundation-model plane with mild jitter.
+    const float4 ep = b.ext_prior[i];
+    const float z = fminf(p.depth_max, fmaxf(p.depth_min, b.ext_meta[i].z * (0.97f + 0.06f * curand_uniform(state))));
+    f = GeneratePerturbedNormal(c, pt, ep, state, 0.025f * M_PI);
+    f.w = PlaneOffsetAtDepth(c, pt, z, f);
+  } else if (weak_prev) {
     f = GenerateRandomPlaneHypothesis(c, pt, state, p.depth_min, p.depth_max);
   } else if (p.planar_prior && b.mask[i] && b.cost[i] >= .1f) {
     f = b.prior[i];
@@ -71,15 +81,20 @@ __device__ int2 CheckerboardPixel(int color) {
   return make_int2(x, 2 * (blockIdx.y * blockDim.y + threadIdx.y) + ((x + color) & 1));
 }
 
-template <int Capacity, bool CachedGray = false>
+template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, bool UseApd = false>
 __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, PatchMatchParams p,
                                                        int iter, int color) {
   ReferenceTile tile;
   if constexpr (CachedGray) {
     extern __shared__ float reference_gray[];
-    tile = LoadReferenceTile(src->images[0], color, reference_gray);
+    if constexpr (UseExtPrior) {
+      tile = LoadReferenceTileExt(src->images[0], b.ext_meta, src->cameras[0].width,
+                                  src->cameras[0].height, color, reference_gray);
+    } else {
+      tile = LoadReferenceTile(src->images[0], color, reference_gray);
+    }
   }
-  PropagateAndRefine<Capacity, CachedGray>(
+  PropagateAndRefine<Capacity, CachedGray, UseExtPrior, UseApd>(
       src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost, b.planes, b.cost,
       b.previous, b.random, b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile);
 }
@@ -87,8 +102,25 @@ __global__ void FilterDepth(Inputs* src, Buffers b, int color) {
   MedianFilterDepth(src->cameras, b.planes, b.cost, CheckerboardPixel(color));
 }
 // A zero mask and no photometric support must not become a depth measurement.
-__global__ void RejectUnsupported(Buffers b, int n) {
+// Optionally fill high-confidence weak-texture pixels from the aligned external prior
+// using a sentinel cost (1.95) so geometry-verified and completed pixels remain distinguishable.
+__global__ void RejectUnsupported(Inputs* src, Buffers b, PatchMatchParams p, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n && b.selected[i] == 0 && b.cost[i] >= 2.f) b.planes[i] = make_float4(0, 0, 0, 0);
+  if (i >= n) return;
+  const bool unsupported = (b.selected[i] == 0 && b.cost[i] >= 2.f) || !(b.planes[i].w > 0.f);
+  if (!unsupported) return;
+  if (p.use_ext_prior && p.ext_completion && b.ext_meta != nullptr) {
+    const float4 em = b.ext_meta[i];
+    const float var_ref = p.reference[i].w;
+    if (var_ref < p.ext_low_tex_var && em.x >= p.ext_completion_conf && em.y < 0.5f &&
+        em.z >= p.depth_min && em.z <= p.depth_max) {
+      float4 wn = CameraNormalToWorld(src->cameras[0], b.ext_prior[i]);
+      wn.w = em.z;
+      b.planes[i] = wn;
+      b.cost[i] = 1.95f;
+      return;
+    }
+  }
+  if (b.selected[i] == 0 && b.cost[i] >= 2.f) b.planes[i] = make_float4(0, 0, 0, 0);
 }
 }  // namespace acmmp::detail

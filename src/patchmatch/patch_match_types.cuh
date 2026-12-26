@@ -15,6 +15,15 @@ struct PatchMatchParams {
   unsigned long long seed;
   float4* reference;
   const CameraPair* pairs;
+  bool use_ext_prior, ext_edge_mask, ext_completion;
+  float ext_weight, ext_low_tex_var, ext_cost_thresh;
+  float ext_depth_sigma_rel, ext_angle_sigma_rad, ext_depth_edge_rel, ext_completion_conf;
+  const float4* ext_prior;
+  const float4* ext_meta;
+  bool ext_apd;
+  int apd_max_radius, apd_num_anchors;
+  float apd_strong_var, apd_center_weight, apd_plane_rel;
+  const short2* apd_anchors;
 };
 struct Inputs {
   Lens cameras[33];
@@ -29,9 +38,10 @@ struct UniformState {
 };
 
 struct Buffers {
-  float4 *planes, *snapshot, *prior;
+  float4 *planes, *snapshot, *prior, *ext_prior, *ext_meta;
   float *cost, *previous, *snapshot_cost;
   UniformState* random;
   unsigned *selected, *mask;
+  short2* apd_anchors;
 };
 }  // namespace acmmp::detail

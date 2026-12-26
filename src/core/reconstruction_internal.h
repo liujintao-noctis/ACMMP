@@ -48,7 +48,10 @@ Neighbors ValidateScene(const Scene&, const Options&);
 void ValidateOptions(const Options&);
 Camera ScaleCamera(Camera cam, int edge);
 Lens ToLens(const Camera& cam);
-Prior BuildPlanarPrior(const Maps& maps, const Lens& lens, cv::Mat* mesh = nullptr);
+Prior BuildPlanarPrior(const Maps& maps, const Lens& lens, cv::Mat* mesh = nullptr,
+                       const cv::Mat* gray = nullptr, const Options* options = nullptr);
+void PackExternalPrior(const PriorView& prior, const Lens& lens, const Options& options,
+                       std::vector<float>& planes, std::vector<float>& meta);
 void FuseDepthMaps(const std::vector<Frame>&, const std::vector<Maps>&, const Neighbors&,
                    const Options&, ThreadPool&, ResultSink&, Statistics&, const std::atomic<bool>&);
 void RunReconstruction(const Scene&, Options, ResultSink&, Statistics&, const std::atomic<bool>&);

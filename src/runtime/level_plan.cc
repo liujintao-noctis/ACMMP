@@ -60,9 +60,10 @@ LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel,
       int max_threads = o.cpu_threads ? workers : std::min(workers, 2 * streams);
       for (int threads = max_threads; threads > 0; --threads) {
         const size_t prepare = size_t(threads) * max_input_pixels * 8;
-        const size_t working = pixels * (size_t(20) * (threads + streams) +
-                                         streams * (10 + 2 * (sources + 1)) * 4 + 24) +
-                               threads * prior_scratch;
+        const size_t working =
+            pixels * (size_t(20) * (threads + streams) +
+                      streams * ((o.use_external_prior ? 18 : 10) + 2 * (sources + 1)) * 4 + 24) +
+            threads * prior_scratch;
         const size_t buffers = total_pixels * 8 + std::max(prepare, working);
         // The first fine pass still reads the preceding level. Mapping only the
         // new generation cannot free a coarse store already resident in RAM.

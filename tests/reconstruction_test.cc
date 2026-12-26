@@ -663,5 +663,112 @@ TEST(Gpu, RearFacingSourcesCannotMatchMirroredPictures) {
   EXPECT_EQ(res.statistics.views[0].valid_pixels, 0u);
   EXPECT_GT(res.statistics.views[1].valid_pixels, 0u);
 }
+
+TEST(Gpu, ExternalPriorTexturelessCompletion) {
+  auto scene = Synthetic();
+  const uint32_t w = scene.views.front().camera.width;
+  const uint32_t h = scene.views.front().camera.height;
+  std::vector<uint8_t> blank(w * h, 128);
+  std::vector<float> p_depth(w * h, 2.0f);
+  std::vector<float> p_normal(w * h * 3, 0.f);
+  std::vector<float> p_conf(w * h, 0.95f);
+  for (size_t i = 0; i < w * h; ++i) p_normal[3 * i + 2] = -1.0f;
+  for (auto& view : scene.views) {
+    view.image.data = blank.data();
+    view.prior = {p_depth.data(), p_normal.data(), p_conf.data(), nullptr, w, h};
+  }
+  Options o;
+  o.cpu_threads = 2;
+  o.gpu_streams = 2;
+  o.use_external_prior = true;
+  o.external_prior_completion = true;
+  o.external_prior_skip_delaunay = true;
+  o.fusion_mode = 1;
+  o.max_normal_angle_deg = 25.f;
+  Reconstructor r;
+  Result res;
+  ASSERT_TRUE(bool(r.Initialize(o)));
+  auto status = r.Reconstruct(scene, res);
+  ASSERT_TRUE(bool(status)) << status.message;
+  EXPECT_GT(res.statistics.valid_pixels, 0u);
+  EXPECT_GT(res.points.size(), 0u);
+  // Completed textureless pixels must carry the sentinel cost (1.95f).
+  bool saw_sentinel = false;
+  for (float c : res.maps[0].cost)
+    if (std::abs(c - 1.95f) < 1e-3f) {
+      saw_sentinel = true;
+      break;
+    }
+  EXPECT_TRUE(saw_sentinel);
+}
 }  // namespace acmmp
 #endif
+
+namespace acmmp {
+namespace {
+TEST(Fusion, WeightedModeAveragesAndRejectsBadNormals) {
+  detail::Frame frame;
+  frame.lens = detail::ToLens(Synthetic().views.front().camera);
+  frame.lens.width = 2;
+  frame.lens.height = 1;
+  frame.gray = cv::Mat::zeros(1, 2, CV_32F);
+  frame.color = cv::Mat(1, 2, CV_8UC3, cv::Scalar(100, 100, 100));
+  std::vector<detail::Frame> frames(4, frame);
+  Statistics stats;
+  detail::DepthMapStore store(frames, "", stats);
+  for (auto& m : store.data) {
+    m.depth.setTo(2.0f);
+    m.packed.setTo(cv::Scalar(0, 0, -1, 2.0f));
+    m.cost.setTo(0.1f);
+  }
+  // Slightly perturb view 1 depth within 1% so weighted mode averages rather than copies ref.
+  store.data[1].depth.at<float>(0, 0) = 2.012f;
+  store.data[1].packed.at<cv::Vec4f>(0, 0)[3] = 2.012f;
+  // Flip normal on column 1 in views 2 and 3 so only 1 consistent normal neighbor remains (< 2).
+  store.data[2].packed.at<cv::Vec4f>(0, 1) = {0, 0, 1, 2.0f};
+  store.data[3].packed.at<cv::Vec4f>(0, 1) = {0, 0, 1, 2.0f};
+  Count result;
+  detail::ThreadPool workers(2);
+  std::atomic<bool> stop{false};
+  Options o;
+  o.fusion_mode = 1;
+  o.max_normal_angle_deg = 25.f;
+  o.min_free_space_violations = 0;
+  detail::FuseDepthMaps(frames, store.data, detail::ValidateScene(Synthetic(), o), o, workers,
+                        result, stats, stop);
+  ASSERT_EQ(result.points.size(), 1u);
+  EXPECT_GT(result.points[0].xyz[2], 2.0005f);
+  EXPECT_LT(result.points[0].xyz[2], 2.012f);
+}
+
+TEST(PlanarPrior, EdgeAwareRejectsCrossBoundaryTriangles) {
+  detail::Lens lens = detail::ToLens(Synthetic().views.front().camera);
+  lens.width = 40;
+  lens.height = 40;
+  lens.depth_min = 0.5f;
+  lens.depth_max = 10.f;
+  detail::Maps maps;
+  maps.packed = cv::Mat(40, 40, CV_32FC4, cv::Scalar(0, 0, -1, 2.0f));
+  maps.cost = cv::Mat(40, 40, CV_32F, cv::Scalar(0.5f));
+  cv::Mat gray(40, 40, CV_32F, cv::Scalar(50.f));
+  // Three low-cost anchors forming a triangle spanning a sharp intensity & normal/depth jump.
+  maps.cost.at<float>(5, 5) = 0.01f;
+  maps.cost.at<float>(5, 30) = 0.01f;
+  maps.cost.at<float>(30, 5) = 0.01f;
+  // Make vertex (5, 30) jump to far depth & rotated normal, with a bright region on the right.
+  maps.packed.at<cv::Vec4f>(5, 30) = {0.9f, 0.f, -0.435f, 5.0f};
+  gray.colRange(20, 40).setTo(200.f);
+  Options off;
+  off.edge_aware_planar_prior = false;
+  Options on;
+  on.edge_aware_planar_prior = true;
+  auto p_old = detail::BuildPlanarPrior(maps, lens, nullptr, &gray, &off);
+  auto p_new = detail::BuildPlanarPrior(maps, lens, nullptr, &gray, &on);
+  int c_old = 0, c_new = 0;
+  for (auto v : p_old.mask) c_old += v != 0;
+  for (auto v : p_new.mask) c_new += v != 0;
+  EXPECT_GT(c_old, 0);
+  EXPECT_EQ(c_new, 0);
+}
+}  // namespace
+}  // namespace acmmp

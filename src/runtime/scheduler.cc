@@ -120,7 +120,7 @@ CudaUpdateConfig ApplyRuntimeProfile(Options& o, const Device& gpu, int edge, in
   return update;
 }
 
-void BuildFrame(const View& v, Frame& f, bool final) {
+void BuildFrame(const View& v, Frame& f, bool final, const Options& o) {
   auto& im = v.image;
   f.lens = ToLens(f.camera);
   cv::Mat input(im.height, im.width, im.format == PixelFormat::kGray8 ? CV_8UC1 : CV_8UC3,
@@ -131,6 +131,12 @@ void BuildFrame(const View& v, Frame& f, bool final) {
   else
     cv::cvtColor(input, mono,
                  im.format == PixelFormat::kRgb8 ? cv::COLOR_RGB2GRAY : cv::COLOR_BGR2GRAY);
+  if (o.low_light_clahe) {
+    cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(o.low_light_clahe_clip, cv::Size(8, 8));
+    cv::Mat enhanced;
+    clahe->apply(mono, enhanced);
+    mono = enhanced;
+  }
   cv::Size target(f.camera.width, f.camera.height);
   cv::Mat fp;
   mono.convertTo(fp, CV_32F);
@@ -233,7 +239,10 @@ void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, Thr
             continue;
           }
           progress = true;
-          if (a.pass == Pass::Photo && o.planar_prior) {
+          const bool has_ext = o.use_external_prior && scene.views[current].prior.depth != nullptr;
+          const bool run_delaunay =
+              o.planar_prior && !(has_ext && o.external_prior_skip_delaunay);
+          if (a.pass == Pass::Photo && run_delaunay) {
             pending.Submit(pool, current, [&, i = current] {
               auto start = Clock::now();
               cv::Mat mesh;
@@ -243,7 +252,8 @@ void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, Thr
                 cv::cvtColor(bytes, mesh, cv::COLOR_GRAY2BGR);
               }
               auto prior = BuildPlanarPrior(output.data[i], frames[i].lens,
-                                            o.save_triangulation ? &mesh : nullptr);
+                                            o.save_triangulation ? &mesh : nullptr,
+                                            &frames[i].gray, &o);
               if (o.save_triangulation)
                 DumpMesh(o.diagnostics_directory, level, scene.views[i].view_id, mesh);
               return std::make_pair(std::move(prior), Ms(start));
@@ -305,6 +315,15 @@ void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, Thr
           job.prev_h = m.packed.rows;
         }
         if (a.pass == Pass::Prior) job.prior = &prior;
+        const bool has_ext = o.use_external_prior && scene.views[current].prior.depth != nullptr;
+        job.run_delaunay = o.planar_prior && !(has_ext && o.external_prior_skip_delaunay);
+        std::vector<float> ext_planes, ext_meta;
+        if (has_ext) {
+          PackExternalPrior(scene.views[current].prior, frames[current].lens, o, ext_planes,
+                            ext_meta);
+          job.ext_prior = ext_planes.data();
+          job.ext_meta = ext_meta.data();
+        }
         gpu.Submit(slot, job);
         progress = true;
       }
@@ -387,7 +406,8 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
       total += size_t(c.width) * c.height;
     }
     const size_t free = FreeDeviceMemory();
-    auto plan = PlanLevel(o, free, device.bytes_per_pixel, width, height, sources, count, total,
+    const size_t bpp = device.bytes_per_pixel + (o.use_external_prior ? 2 * 16 : 0);
+    auto plan = PlanLevel(o, free, bpp, width, height, sources, count, total,
                           max_input_pixels, cores, previous ? previous->resident_bytes : 0);
     plan.update = update;
     if (!pool || stats.threads != plan.threads) {
@@ -401,7 +421,7 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
     const std::string scratch = plan.spill ? o.scratch_directory : std::string();
     pool->For(count, [&](int i) {
       Cancelled(cancel);
-      BuildFrame(scene.views[i], frames[i], level + 1 == levels);
+      BuildFrame(scene.views[i], frames[i], level + 1 == levels, o);
     });
     auto gpu = CreateBackend(o, stats, width, height, min_sources, sources + 1, device, plan);
     stats.pyramid_ms += Ms(scale_start);

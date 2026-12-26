@@ -51,7 +51,7 @@ __device__ __forceinline__ int FindNearCandidate(const float* costs, int width, 
   return best.y * width + best.x;
 }
 
-template <int Capacity, bool CachedGray>
+template <int Capacity, bool CachedGray, bool UseExtPrior = false, bool UseApd = false>
 __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
                                    const cudaTextureObject_t* depths, const Lens* cameras,
                                    const float4* plane_hypotheses, const float* costs,
@@ -79,8 +79,9 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
   float cost_array[8][Capacity];
   for (int i = 0; i < 8; ++i) {
     if (positions[i] >= 0)
-      ComputeSourceCosts<CachedGray>(images, cameras, p, plane_hypotheses[positions[i]],
-                                     cost_array[i], params, tile);
+      ComputeSourceCosts<CachedGray, UseExtPrior, UseApd>(images, cameras, p,
+                                                          plane_hypotheses[positions[i]],
+                                                          cost_array[i], params, tile);
   }
 
   // Multi-hypothesis Joint View Selection
@@ -175,8 +176,9 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
   unsigned int support = 0;
   for (int i = 0; i < params.num_images - 1; ++i) {
     if (view_weights[i] == 0) continue;
-    float ncc = BilateralNccCost<CachedGray>(images[0], cameras[0], images[i + 1], cameras[i + 1],
-                                             i + 1, p, plane_hypotheses[center], params, tile);
+    float ncc = BilateralNccCost<CachedGray, UseExtPrior, UseApd>(
+        images[0], cameras[0], images[i + 1], cameras[i + 1], i + 1, p, plane_hypotheses[center],
+        params, tile);
     if (ncc < 2.f) SetViewBit(support, i);
     if (params.geom_consistency) {
       cost_now += view_weights[i] *
@@ -191,7 +193,25 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
   float depth_now = DepthFromPlane(cameras[0], plane_hypotheses[center], p);
   float restricted_cost = 0.0f;
   int accepted_neighbor = -1;
-  if (params.planar_prior && plane_masks[center]) {
+  float ext_alpha = 0.0f;
+  float ext_z = 0.0f;
+  float4 ext_plane = {};
+  if constexpr (UseExtPrior) {
+    if (params.use_ext_prior && params.ext_meta != nullptr && params.ext_prior != nullptr) {
+      const float4 em = params.ext_meta[center];
+      if (em.x > 0.05f && em.z >= params.depth_min && em.z <= params.depth_max) {
+        const float var_ref = params.reference[center].w;
+        const float tex_weak =
+            fmaxf(0.0f, fminf(1.0f, 1.0f - var_ref / params.ext_low_tex_var));
+        ext_alpha = params.ext_weight * em.x * tex_weak;
+        ext_z = em.z;
+        ext_plane = params.ext_prior[center];
+      }
+    }
+  }
+  const bool use_delaunay = params.planar_prior && plane_masks[center];
+  const bool use_ext = UseExtPrior && !use_delaunay && ext_alpha > 0.02f;
+  if (use_delaunay) {
     float restricted_final_costs[8] = {0.0f};
     float gamma = 0.5f;
     float depth_sigma = (params.depth_max - params.depth_min) / 64.0f;
@@ -236,6 +256,45 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
         accepted_neighbor = max_cost_idx;
       }
     }
+  } else if constexpr (UseExtPrior) {
+    if (use_ext) {
+      float restricted_final_costs[8] = {0.0f};
+      const float beta = 0.18f;
+      for (int i = 0; i < 8; ++i) {
+        if (positions[i] >= 0) {
+          const float cand_z = DepthFromPlane(cameras[0], plane_hypotheses[positions[i]], p);
+          restricted_final_costs[i] =
+              expf(-final_costs[i] * final_costs[i] / beta) *
+              ExtPriorFactor(ext_alpha, ext_z, ext_plane, cand_z, plane_hypotheses[positions[i]],
+                             params);
+        }
+      }
+      const int max_cost_idx = FindMaxCostIndex(restricted_final_costs, 8);
+      const float restricted_cost_now =
+          expf(-cost_now * cost_now / beta) *
+          ExtPriorFactor(ext_alpha, ext_z, ext_plane, depth_now, plane_hypotheses[center], params);
+      restricted_cost = restricted_cost_now;
+      if (positions[max_cost_idx] >= 0) {
+        float depth_before = DepthFromPlane(cameras[0], plane_hypotheses[positions[max_cost_idx]], p);
+        if (depth_before >= params.depth_min && depth_before <= params.depth_max &&
+            restricted_final_costs[max_cost_idx] > restricted_cost_now) {
+          depth_now = depth_before;
+          plane_hypotheses_now = plane_hypotheses[positions[max_cost_idx]];
+          cost_now = final_costs[max_cost_idx];
+          restricted_cost = restricted_final_costs[max_cost_idx];
+          accepted_neighbor = max_cost_idx;
+        }
+      }
+    } else if (positions[min_cost_idx] >= 0) {
+      float depth_before = DepthFromPlane(cameras[0], plane_hypotheses[positions[min_cost_idx]], p);
+      if (depth_before >= params.depth_min && depth_before <= params.depth_max &&
+          final_costs[min_cost_idx] < cost_now) {
+        depth_now = depth_before;
+        plane_hypotheses_now = plane_hypotheses[positions[min_cost_idx]];
+        cost_now = final_costs[min_cost_idx];
+        accepted_neighbor = min_cost_idx;
+      }
+    }
   } else if (positions[min_cost_idx] >= 0) {
     float depth_before = DepthFromPlane(cameras[0], plane_hypotheses[positions[min_cost_idx]], p);
 
@@ -254,12 +313,15 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
       if (view_weights[j] > 0 && cost_array[accepted_neighbor][j] < 2.f) SetViewBit(support, j);
   }
 
-  RefinePlane<CachedGray>(images, depths, cameras, &plane_hypotheses_now, &depth_now, &cost_now,
-                          &state, view_weights, weight_norm, prior_planes, plane_masks,
-                          &restricted_cost, support, p, params, tile);
+  RefinePlane<CachedGray, UseExtPrior, UseApd>(
+      images, depths, cameras, &plane_hypotheses_now, &depth_now, &cost_now, &state, view_weights,
+      weight_norm, prior_planes, plane_masks, &restricted_cost, support, p, params, tile,
+      ext_alpha, ext_z, ext_plane);
 
   SaveUniformState(state, rand_states[center]);
-  if (!params.hierarchy || cost_now < pre_costs[center] - 0.1f) {
+  if (!params.hierarchy || cost_now < pre_costs[center] - 0.1f ||
+      (use_ext && ext_alpha > 0.25f && pre_costs[center] > params.ext_cost_thresh &&
+       cost_now < pre_costs[center])) {
     // Commit the pixel as one unit, including after refinement. A rejected
     // hierarchical proposal must leave the previous support mask untouched.
     selected_views[center] = support;

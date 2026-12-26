@@ -43,6 +43,135 @@ __device__ float ComputeBilateralWeight(const float x_dist, const float y_dist, 
              color_dist / (2.0f * sigma_color * sigma_color));
 }
 
+__device__ __forceinline__ float ExtTapWeight(const PatchMatchParams& p, int w, int h,
+                                                float4 center_meta, int cx, int cy, int tx,
+                                                int ty) {
+  if (!p.use_ext_prior || !p.ext_edge_mask || !p.ext_meta) return 1.f;
+  if (tx == cx && ty == cy) return 1.f;
+  if (tx < 0 || tx >= w || ty < 0 || ty >= h) return 1.f;
+  const float4 tap_meta = __ldg(&p.ext_meta[ty * w + tx]);
+  if (center_meta.y < 0.5f && tap_meta.y >= 0.5f) return 0.f;
+  if (center_meta.z > 0.f && tap_meta.z > 0.f &&
+      fabsf(tap_meta.z - center_meta.z) > p.ext_depth_edge_rel * center_meta.z)
+    return 0.f;
+  return 1.f;
+}
+
+__device__ __forceinline__ float ExtTapWeightCached(const PatchMatchParams& p, float4 center_meta,
+                                                      int cx, int cy, int2 tap_pt,
+                                                      const ReferenceTile& tile) {
+  if (!p.ext_edge_mask) return 1.f;
+  if (tap_pt.x == cx && tap_pt.y == cy) return 1.f;
+  float tap_z = 0.f;
+  uint8_t tap_edge = 0;
+  tile.SampleExt(tap_pt, tap_z, tap_edge);
+  if (center_meta.y < 0.5f && tap_edge) return 0.f;
+  if (center_meta.z > 0.f && tap_z > 0.f &&
+      fabsf(tap_z - center_meta.z) > p.ext_depth_edge_rel * center_meta.z)
+    return 0.f;
+  return 1.f;
+}
+
+// Precompute up to apd_num_anchors edge-safe, same-plane, strong-texture anchor pixels per
+// weak-texture pixel (APD-MVS idea accelerated with aligned DA3/MoGe depth, normal & edge prior).
+__global__ void BuildApdAnchors(Inputs* src, Buffers b, PatchMatchParams p) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  const Lens& c = src->cameras[0];
+  if (x >= c.width || y >= c.height || !b.apd_anchors) return;
+  const int idx = y * c.width + x;
+  const int k_num = p.apd_num_anchors;
+  short2* out = b.apd_anchors + size_t(idx) * k_num;
+  for (int k = 0; k < k_num; ++k) out[k] = make_short2(-1, -1);
+  if (!p.use_ext_prior || !p.ext_apd || !b.ext_meta || !b.ext_prior) return;
+  if (p.reference[idx].w >= p.ext_low_tex_var) return;
+  const float4 cm = __ldg(&b.ext_meta[idx]);
+  if (!(cm.x > 0.05f && cm.z >= p.depth_min && cm.z <= p.depth_max)) return;
+  const float4 nc = __ldg(&b.ext_prior[idx]);
+  const float rx0 = (x - c.K[2]) / c.K[0];
+  const float ry0 = (y - c.K[5]) / c.K[4];
+  const float xc = cm.z * rx0, yc = cm.z * ry0, zc = cm.z;
+  const float dc = -(nc.x * xc + nc.y * yc + nc.z * zc);
+  const float jitter = 0.13f * float((x * 7 + y * 13) & 7);
+  const float inv_k = (2.f * 3.1415926535f) / float(k_num);
+  const int margin = 3;
+  for (int k = 0; k < k_num; ++k) {
+    const float ang = float(k) * inv_k + jitter;
+    const float dx = cosf(ang), dy = sinf(ang);
+    float prev_z = cm.z;
+    for (int r = 4; r <= p.apd_max_radius; r += (r < 20 ? 2 : 3)) {
+      const int qx = int(rintf(x + dx * r));
+      const int qy = int(rintf(y + dy * r));
+      if (qx < margin || qy < margin || qx >= c.width - margin || qy >= c.height - margin) break;
+      const int qidx = qy * c.width + qx;
+      const float4 qm = __ldg(&b.ext_meta[qidx]);
+      if (cm.y < 0.5f && qm.y >= 0.5f) break;
+      if (qm.z > 0.f && fabsf(qm.z - prev_z) > p.ext_depth_edge_rel * prev_z) break;
+      if (!(qm.z >= p.depth_min && qm.z <= p.depth_max)) continue;
+      prev_z = qm.z;
+      if (p.reference[qidx].w < p.apd_strong_var) continue;
+      const float xq = qm.z * (qx - c.K[2]) / c.K[0];
+      const float yq = qm.z * (qy - c.K[5]) / c.K[4];
+      const float plane_err = fabsf(nc.x * xq + nc.y * yq + nc.z * qm.z + dc);
+      if (plane_err > p.apd_plane_rel * cm.z) continue;
+      const float4 nq = __ldg(&b.ext_prior[qidx]);
+      if (nc.x * nq.x + nc.y * nq.y + nc.z * nq.z < 0.9063f) continue;
+      out[k] = make_short2(static_cast<short>(qx), static_cast<short>(qy));
+      break;
+    }
+  }
+}
+
+__device__ __forceinline__ float ApdAnchorNccCost(const cudaTextureObject_t ref_image,
+                                                  const cudaTextureObject_t src_image,
+                                                  const Lens src_camera, const float* H,
+                                                  const int2 p, int ref_width,
+                                                  const PatchMatchParams& params,
+                                                  int& valid_anchors) {
+  valid_anchors = 0;
+  const int k_num = params.apd_num_anchors;
+  const short2* anchors = params.apd_anchors + size_t(p.y * ref_width + p.x) * k_num;
+  float strong_cost = 0.f;
+  constexpr float kInv25 = 1.f / 25.f;
+  for (int k = 0; k < k_num; ++k) {
+    const short2 q = anchors[k];
+    if (q.x < 0) continue;
+    const int2 qi = make_int2(q.x, q.y);
+    const float zq = H[6] * qi.x + H[7] * qi.y + H[8];
+    if (!(zq > 0.f) || !isfinite(zq)) continue;
+    const float2 sq = WarpPixelToSource(H, qi);
+    if (!(sq.x >= 2.f && sq.x < src_camera.width - 2.f && sq.y >= 2.f &&
+          sq.y < src_camera.height - 2.f))
+      continue;
+    float sum_r = 0.f, sum_rr = 0.f, sum_s = 0.f, sum_ss = 0.f, sum_rs = 0.f;
+    for (int i = -2; i <= 2; ++i) {
+      for (int j = -2; j <= 2; ++j) {
+        const int2 rp = make_int2(qi.x + i, qi.y + j);
+        const float rv = tex2D<float>(ref_image, rp.x + 0.5f, rp.y + 0.5f);
+        const float2 sp = WarpPixelToSource(H, rp);
+        const float sv = tex2D<float>(src_image, sp.x + 0.5f, sp.y + 0.5f);
+        sum_r += rv;
+        sum_rr += rv * rv;
+        sum_s += sv;
+        sum_ss += sv * sv;
+        sum_rs += rv * sv;
+      }
+    }
+    sum_r *= kInv25;
+    sum_rr *= kInv25;
+    sum_s *= kInv25;
+    sum_ss *= kInv25;
+    sum_rs *= kInv25;
+    const float var_r = sum_rr - sum_r * sum_r;
+    const float var_s = sum_ss - sum_s * sum_s;
+    if (var_r < 1e-5f || var_s < 1e-5f) continue;
+    const float cov = sum_rs - sum_r * sum_s;
+    strong_cost += max(0.f, min(2.f, 1.f - cov / sqrtf(var_r * var_s)));
+    ++valid_anchors;
+  }
+  return valid_anchors > 0 ? strong_cost / float(valid_anchors) : 2.f;
+}
+
 // Reference statistics depend only on the pixel and the scale, not on the
 // plane hypothesis or the source image. Keep the original row reduction order.
 __global__ void ComputeReferencePatchStats(Inputs* src, PatchMatchParams p) {
@@ -51,13 +180,17 @@ __global__ void ComputeReferencePatchStats(Inputs* src, PatchMatchParams p) {
   if (x >= c.width || y >= c.height) return;
   auto tex = src->images[0];
   float center = tex2D<float>(tex, x + .5f, y + .5f);
+  const float4 center_meta =
+      (p.use_ext_prior && p.ext_meta) ? p.ext_meta[y * c.width + x] : make_float4(0, 0, 0, 0);
   float total = 0, sum = 0, square = 0, lo = FLT_MAX, hi = -FLT_MAX;
   int radius = p.patch_size / 2;
   for (int i = -radius; i <= radius; i += p.radius_increment) {
     float weight_row = 0, sum_row = 0, square_row = 0;
     for (int j = -radius; j <= radius; j += p.radius_increment) {
+      const float mask = ExtTapWeight(p, c.width, c.height, center_meta, x, y, x + i, y + j);
+      if (mask == 0.f) continue;
       float r = tex2D<float>(tex, x + i + .5f, y + j + .5f);
-      float w = ComputeBilateralWeight(i, j, r, center, p.sigma_spatial, p.sigma_color);
+      float w = mask * ComputeBilateralWeight(i, j, r, center, p.sigma_spatial, p.sigma_color);
       sum_row += w * r;
       square_row += w * r * r;
       weight_row += w;
@@ -73,7 +206,7 @@ __global__ void ComputeReferencePatchStats(Inputs* src, PatchMatchParams p) {
   square *= inv;
   p.reference[y * c.width + x] = make_float4(center, inv, sum, hi > lo ? square - sum * sum : 0.f);
 }
-template <bool CachedGray = false>
+template <bool CachedGray = false, bool UseExtPrior = false, bool UseApd = false>
 __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Lens ref_camera,
                                   const cudaTextureObject_t src_image, const Lens src_camera,
                                   int source, const int2 p, const float4 plane_hypothesis,
@@ -98,7 +231,19 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
   {
     const float4 r = params.reference[p.y * ref_camera.width + p.x];
     const float ref_center_pix = r.x, inv_bilateral_weight_sum = r.y, sum_ref = r.z, var_ref = r.w;
+    int apd_valid = 0;
+    float apd_cost = cost_max;
+    if constexpr (UseApd) {
+      if (params.ext_apd && params.apd_anchors != nullptr && var_ref < params.ext_low_tex_var) {
+        apd_cost = ApdAnchorNccCost(ref_image, src_image, src_camera, H, p, ref_camera.width,
+                                    params, apd_valid);
+        if (var_ref < 1e-5f) return apd_valid > 0 ? apd_cost : cost_max;
+      }
+    }
     if (var_ref < 1e-5f) return cost_max;
+    const float4 center_meta = (UseExtPrior && params.use_ext_prior && params.ext_meta)
+                                   ? __ldg(&params.ext_meta[p.y * ref_camera.width + p.x])
+                                   : make_float4(0, 0, 0, 0);
     float sum_src = 0, sum_src_src = 0, sum_ref_src = 0;
     float src_lo = FLT_MAX, src_hi = -FLT_MAX;
     for (int i = -radius; i < radius + 1; i += params.radius_increment) {
@@ -108,14 +253,24 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
 
       for (int j = -radius; j < radius + 1; j += params.radius_increment) {
         const int2 ref_pt = make_int2(p.x + i, p.y + j);
+        float mask = 1.f;
+        if constexpr (UseExtPrior) {
+          if constexpr (CachedGray) {
+            mask = ExtTapWeightCached(params, center_meta, p.x, p.y, ref_pt, tile);
+          } else {
+            mask = ExtTapWeight(params, ref_camera.width, ref_camera.height, center_meta, p.x, p.y,
+                                ref_pt.x, ref_pt.y);
+          }
+          if (mask == 0.f) continue;
+        }
         const float ref_pix = tile.Sample<CachedGray>(ref_image, ref_pt);
         const float2 src_pt = WarpPixelToSource(H, ref_pt);
         const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
         src_lo = fminf(src_lo, src_pix);
         src_hi = fmaxf(src_hi, src_pix);
 
-        const float weight = ComputeBilateralWeight(i, j, ref_pix, ref_center_pix,
-                                                    params.sigma_spatial, params.sigma_color);
+        const float weight = mask * ComputeBilateralWeight(i, j, ref_pix, ref_center_pix,
+                                                           params.sigma_spatial, params.sigma_color);
         sum_src_row += weight * src_pix;
         sum_src_src_row += weight * src_pix * src_pix;
         sum_ref_src_row += weight * ref_pix * src_pix;
@@ -125,21 +280,26 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
       sum_src_src += sum_src_src_row;
       sum_ref_src += sum_ref_src_row;
     }
-    if (src_hi <= src_lo) return cost_max;
-    sum_src *= inv_bilateral_weight_sum;
-    sum_src_src *= inv_bilateral_weight_sum;
-    sum_ref_src *= inv_bilateral_weight_sum;
-
-    const float var_src = sum_src_src - sum_src * sum_src;
-
-    const float kMinVar = 1e-5f;
-    if (var_ref < kMinVar || var_src < kMinVar) {
-      return cost_max;
-    } else {
-      const float covar_src_ref = sum_ref_src - sum_ref * sum_src;
-      const float var_ref_src = sqrt(var_ref * var_src);
-      return max(0.0f, min(cost_max, 1.0f - covar_src_ref / var_ref_src));
+    float center_cost = cost_max;
+    if (src_hi > src_lo) {
+      sum_src *= inv_bilateral_weight_sum;
+      sum_src_src *= inv_bilateral_weight_sum;
+      sum_ref_src *= inv_bilateral_weight_sum;
+      const float var_src = sum_src_src - sum_src * sum_src;
+      const float kMinVar = 1e-5f;
+      if (var_ref >= kMinVar && var_src >= kMinVar) {
+        const float covar_src_ref = sum_ref_src - sum_ref * sum_src;
+        const float var_ref_src = sqrt(var_ref * var_src);
+        center_cost = max(0.0f, min(cost_max, 1.0f - covar_src_ref / var_ref_src));
+      }
     }
+    if constexpr (UseApd) {
+      if (apd_valid > 0) {
+        return params.apd_center_weight * center_cost +
+               (1.f - params.apd_center_weight) * apd_cost;
+      }
+    }
+    return center_cost;
   }
 }
 
@@ -186,13 +346,13 @@ __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const 
   }
 }
 
-template <bool CachedGray>
+template <bool CachedGray, bool UseExtPrior = false, bool UseApd = false>
 __device__ void ComputeSourceCosts(const cudaTextureObject_t* images, const Lens* cameras,
                                    const int2 p, const float4 plane_hypothesis, float* cost_vector,
                                    const PatchMatchParams params, const ReferenceTile& tile) {
   for (int i = 1; i < params.num_images; ++i) {
-    cost_vector[i - 1] = BilateralNccCost<CachedGray>(images[0], cameras[0], images[i], cameras[i],
-                                                      i, p, plane_hypothesis, params, tile);
+    cost_vector[i - 1] = BilateralNccCost<CachedGray, UseExtPrior, UseApd>(
+        images[0], cameras[0], images[i], cameras[i], i, p, plane_hypothesis, params, tile);
   }
 }
 

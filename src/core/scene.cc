@@ -22,7 +22,33 @@ void ValidateOptions(const Options& o) {
       o.patchmatch_iterations > 1000 || o.geometric_iterations < 0 ||
       o.geometric_iterations > 1000 || o.min_consistent_views < 1 || o.min_consistent_views > 32 ||
       !(o.max_reprojection_error_px > 0 && o.max_relative_depth_error > 0 &&
-        std::isfinite(o.max_reprojection_error_px + o.max_relative_depth_error)))
+        std::isfinite(o.max_reprojection_error_px + o.max_relative_depth_error)) ||
+      o.fusion_mode < 0 || o.fusion_mode > 1 ||
+      !(o.planar_max_normal_angle_deg > 0 && o.planar_max_normal_angle_deg <= 180.f &&
+        o.planar_max_plane_residual_rel > 0 && o.planar_max_edge_grad > 0 &&
+        std::isfinite(o.planar_max_normal_angle_deg + o.planar_max_plane_residual_rel +
+                      o.planar_max_edge_grad)) ||
+      !(o.low_light_clahe_clip > 0 && std::isfinite(o.low_light_clahe_clip)) ||
+      !(o.max_normal_angle_deg >= 0 && o.max_normal_angle_deg <= 180.f &&
+        std::isfinite(o.max_normal_angle_deg)) ||
+      o.min_free_space_violations < 0 || o.min_free_space_violations > 32 ||
+      !(o.free_space_ratio > 0 && o.free_space_ratio < 0.9f &&
+        std::isfinite(o.free_space_ratio)) ||
+      !(o.external_prior_weight >= 0 && o.external_prior_weight <= 1.f &&
+        o.external_prior_low_tex_var > 0 && o.external_prior_cost_thresh >= 0 &&
+        o.external_prior_cost_thresh <= 2.f && o.external_prior_depth_sigma_rel > 0 &&
+        o.external_prior_angle_sigma_deg > 0 && o.external_prior_angle_sigma_deg <= 180.f &&
+        o.external_prior_depth_edge_rel > 0 && o.external_prior_completion_conf >= 0 &&
+        o.external_prior_completion_conf <= 1.f &&
+        std::isfinite(o.external_prior_weight + o.external_prior_low_tex_var +
+                      o.external_prior_cost_thresh + o.external_prior_depth_sigma_rel +
+                      o.external_prior_angle_sigma_deg + o.external_prior_depth_edge_rel +
+                      o.external_prior_completion_conf)) ||
+      o.apd_max_radius < 4 || o.apd_max_radius > 256 || o.apd_num_anchors < 1 ||
+      o.apd_num_anchors > 8 ||
+      !(o.apd_strong_var > 0 && o.apd_center_weight >= 0 && o.apd_center_weight <= 1.f &&
+        o.apd_plane_rel > 0 &&
+        std::isfinite(o.apd_strong_var + o.apd_center_weight + o.apd_plane_rel)))
     throw Status{Error::kInvalidArgument, "invalid runtime or matching parameters", "initialize"};
 }
 void ValidateCameraAndImage(const Camera& c, const ImageView& im, uint32_t view_id,
@@ -62,6 +88,10 @@ Neighbors ValidateScene(const Scene& scene, const Options& options) {
     };
     if (!ids.emplace(v.view_id, ids.size()).second) fail("duplicate ID");
     ValidateCameraAndImage(v.camera, v.image, v.view_id);
+    if (v.prior.depth || v.prior.normal || v.prior.confidence || v.prior.edge) {
+      if (v.prior.width != v.image.width || v.prior.height != v.image.height)
+        fail("prior dimensions must match image dimensions");
+    }
     if (v.source_view_ids.size() > 32 ||
         int(v.source_view_ids.size()) < options.min_consistent_views)
       fail("source count outside fusion minimum or kernel limit");

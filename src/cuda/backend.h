@@ -34,6 +34,9 @@ struct Job {
   const float* cost = nullptr;
   int prev_w = 0, prev_h = 0;
   const Prior* prior = nullptr;
+  const float* ext_prior = nullptr;  // camera-frame plane (nx, ny, nz, d)
+  const float* ext_meta = nullptr;   // (conf, edge, depth_z, 0)
+  bool run_delaunay = true;
 };
 struct Device {
   std::string name, uuid;
