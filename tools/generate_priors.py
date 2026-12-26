@@ -748,8 +748,6 @@ def _post_da3(view, pairs, args, sparse, combined):
     if args.mode in ("da3_analytic", "da3_moge_fast"):
         native = depths[0].shape[::-1]
         model_depth = raw if native == view.size else _merge(depths, native)
-        if native != view.size:
-            edge = cv2.max(edge, resize_edges(compute_depth_edges(model_depth, rel_thresh=0.08, dilate=False), view.size))
     stats["edge_ratio"] = round(float(np.count_nonzero(edge) / edge.size), 4)
     write_dmb(args.out / f"{view.vid:08d}_depth.dmb", d)
     if not combined or args.also_save_da3_dir:
@@ -785,10 +783,8 @@ def _finish_conf(view, saved, limits, args):
 
 def _post_moge(view, d, args, sparse, saved, limits):
     normal = _model_normals(d, view)
-    if d.shape[::-1] != view.size:
-        edge = resize_edges(compute_depth_edges(d, rel_thresh=0.08, dilate=False), view.size)
-    else:
-        edge = compute_depth_edges(d)
+    d_full = d if d.shape[::-1] == view.size else cv2.resize(d, view.size, interpolation=cv2.INTER_LINEAR)
+    edge = compute_depth_edges(d_full)
     if saved is not None:
         stats = _finish_conf(view, saved, limits, args)
         if args.also_save_da3_dir:
