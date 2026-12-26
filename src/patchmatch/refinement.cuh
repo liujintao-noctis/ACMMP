@@ -17,13 +17,14 @@ __device__ __forceinline__ float ExtPriorFactor(float alpha, float ext_z, float4
 template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0>
 __device__ void RefinePlane(const cudaTextureObject_t* images,
                             const cudaTextureObject_t* depth_images, const Lens* cameras,
-                            float4* plane_hypothesis, float* depth, float* cost,
+                            float4* plane_hypothesis, float* depth, MatchScore* best,
                             curandState* rand_state, const float* view_weights,
                             const float weight_norm, float4* prior_planes,
                             unsigned int* plane_masks, float* restricted_cost,
                             unsigned int& support, const int2 p, const PatchMatchParams params,
-                            const ReferenceTile& tile, float ext_alpha = 0.f, float ext_z = 0.f,
-                            float4 ext_plane = {}) {
+                            const ReferenceTile& tile, bool protect_converged, float ext_alpha,
+                            float ext_z, float4 ext_plane) {
+  const bool protect = UseExtPrior && protect_converged;
   float perturbation = 0.02f;
   const int center = p.y * cameras[0].width + p.x;
 
@@ -69,6 +70,8 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
   float4 plane_hypothesis_perturbed =
       GeneratePerturbedNormal(cameras[0], p, *plane_hypothesis, rand_state, perturbation * M_PI);
 
+  // The sixth candidate is the unperturbed external plane. All proposals and
+  // the incumbent use the same sampled sources, multiplicities and normalization.
   const int num_planes = use_ext ? 6 : 5;
   float depths[6] = {depth_rand, *depth, depth_rand, *depth, depth_perturbed, ext_z};
   float4 normals[6] = {*plane_hypothesis, plane_hypothesis_rand, plane_hypothesis_rand,
@@ -78,7 +81,7 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
     float4 temp_plane_hypothesis = normals[i];
     temp_plane_hypothesis.w = PlaneOffsetAtDepth(cameras[0], p, depths[i], temp_plane_hypothesis);
 
-    float temp_cost = 0.0f;
+    MatchScore candidate;
     unsigned int valid_views = 0;
     for (int j = 0; j < params.num_images - 1; ++j) {
       if (view_weights[j] > 0) {
@@ -86,66 +89,45 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
             images[0], cameras[0], images[j + 1], cameras[j + 1], j + 1, p, temp_plane_hypothesis,
             params, tile);
         if (ncc < 2.f) SetViewBit(valid_views, j);
-        if (params.geom_consistency) {
-          temp_cost += view_weights[j] *
-                       (ncc + 0.2f * GeometricConsistencyCost<true>(depth_images[j + 1], cameras[0],
-                                                                    cameras[j + 1],
-                                                                    temp_plane_hypothesis, p));
-        } else {
-          temp_cost += view_weights[j] * ncc;
-        }
+        candidate.Add<true>(view_weights[j], ncc, depth_images, cameras, j + 1,
+                            temp_plane_hypothesis, p, params.geom_consistency, protect);
       }
     }
-    temp_cost /= weight_norm;
-
-    const float depth_before = DepthFromPlane<true>(cameras[0], temp_plane_hypothesis, p);
+    candidate.Normalize(weight_norm, params.geom_consistency, protect);
+    const float temp_cost = candidate.total;
+    // A prior likelihood alone must never displace a better data fit.
+    if (protect && (!valid_views || !ImprovesDataCost(temp_cost, best->total))) continue;
+    const float depth_before = protect ? DepthFromPlane(cameras[0], temp_plane_hypothesis, p)
+                                       : DepthFromPlane<true>(cameras[0], temp_plane_hypothesis, p);
+    if (!(depth_before >= params.depth_min && depth_before <= params.depth_max)) continue;
 
     if (use_delaunay) {
-      float depth_diff = depths[i] - depth_prior;
+      float depth_diff = (protect ? depth_before : depths[i]) - depth_prior;
       float angle_cos = Vec3DotVec3(prior_planes[center], temp_plane_hypothesis);
       float angle_diff = acosf(fminf(1.f, fmaxf(-1.f, angle_cos)));
       float prior = gamma + exp(-depth_diff * depth_diff / two_depth_sigma_squared) *
                                 exp(-angle_diff * angle_diff / two_angle_sigma_squared);
       float restricted_temp_cost = exp(-temp_cost * temp_cost / beta) * prior;
-      if (depth_before >= params.depth_min && depth_before <= params.depth_max &&
-          restricted_temp_cost > *restricted_cost) {
-        *depth = depth_before;
-        *plane_hypothesis = temp_plane_hypothesis;
-        *cost = temp_cost;
-        support = valid_views;
-        *restricted_cost = restricted_temp_cost;
-      }
+      if (!(restricted_temp_cost > *restricted_cost)) continue;
+      *restricted_cost = restricted_temp_cost;
     } else if constexpr (UseExtPrior) {
       if (use_ext) {
         float restricted_temp_cost =
-            exp(-temp_cost * temp_cost / beta) *
-            ExtPriorFactor(ext_alpha, ext_z, ext_plane, depths[i], temp_plane_hypothesis, params);
-        if (depth_before >= params.depth_min && depth_before <= params.depth_max &&
-            restricted_temp_cost > *restricted_cost) {
-          *depth = depth_before;
-          *plane_hypothesis = temp_plane_hypothesis;
-          *cost = temp_cost;
-          support = valid_views;
-          *restricted_cost = restricted_temp_cost;
-        }
-      } else {
-        if (depth_before >= params.depth_min && depth_before <= params.depth_max &&
-            temp_cost < *cost) {
-          *depth = depth_before;
-          *plane_hypothesis = temp_plane_hypothesis;
-          *cost = temp_cost;
-          support = valid_views;
-        }
+            exp(-temp_cost * temp_cost / beta) * ExtPriorFactor(ext_alpha, ext_z, ext_plane,
+                                                                protect ? depth_before : depths[i],
+                                                                temp_plane_hypothesis, params);
+        if (!(restricted_temp_cost > *restricted_cost)) continue;
+        *restricted_cost = restricted_temp_cost;
+      } else if (!(temp_cost < best->total)) {
+        continue;
       }
-    } else {
-      if (depth_before >= params.depth_min && depth_before <= params.depth_max &&
-          temp_cost < *cost) {
-        *depth = depth_before;
-        *plane_hypothesis = temp_plane_hypothesis;
-        *cost = temp_cost;
-        support = valid_views;
-      }
+    } else if (!(temp_cost < best->total)) {
+      continue;
     }
+    *depth = depth_before;
+    *plane_hypothesis = temp_plane_hypothesis;
+    *best = candidate;
+    support = valid_views;
   }
 }
 

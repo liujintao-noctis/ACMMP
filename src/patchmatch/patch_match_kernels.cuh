@@ -43,7 +43,8 @@ __global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
 }
 
 template <int Capacity, bool Masked = false>
-__global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, bool initial) {
+__global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, bool initial,
+                                 bool protect) {
   int2 pt = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
   Lens c = src->cameras[0];
   if (pt.x >= c.width || pt.y >= c.height) return;
@@ -54,10 +55,15 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
   float4 f;
   const bool have_ext = p.use_ext_prior && b.ext_meta != nullptr && b.ext_meta[i].x > 0.05f &&
                         b.ext_meta[i].z >= p.depth_min && b.ext_meta[i].z <= p.depth_max;
-  const bool weak_prev = !initial || !(b.planes[i].w > 0) ||
-                         !isfinite(b.planes[i].x + b.planes[i].y + b.planes[i].z);
-  const bool use_cost = !Masked || p.has_initial_cost;
-  const bool prefer_ext = have_ext && (weak_prev || (use_cost && b.cost[i] > p.ext_cost_thresh));
+  const bool weak_prev =
+      !initial || !(b.planes[i].w > 0) ||
+      !isfinite(b.planes[i].x + b.planes[i].y + b.planes[i].z) ||
+      (protect && (!(b.planes[i].w >= p.depth_min && b.planes[i].w <= p.depth_max) ||
+                   !(Vec3DotVec3(b.planes[i], b.planes[i]) > 0.f)));
+  // Never read a different view's stale slot, even on the unmasked 25-tap path.
+  const float previous = p.has_initial_cost ? b.cost[i] : 2.f;
+  const bool prefer_ext = have_ext && PreferExternalSeed(weak_prev, protect, p.has_initial_cost,
+                                                         previous, p.ext_cost_thresh);
   if (prefer_ext) {
     // Seed coherently from the aligned foundation-model plane with mild jitter.
     const float4 ep = b.ext_prior[i];
@@ -66,7 +72,7 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
     f.w = PlaneOffsetAtDepth(c, pt, z, f);
   } else if (weak_prev) {
     f = GenerateRandomPlaneHypothesis(c, pt, state, p.depth_min, p.depth_max);
-  } else if (p.planar_prior && b.mask[i] && b.cost[i] >= .1f) {
+  } else if (!protect && p.planar_prior && p.has_initial_cost && b.mask[i] && previous >= .1f) {
     f = b.prior[i];
     float distance = f.w * (.94f + .12f * curand_uniform(state));
     f = GeneratePerturbedNormal(c, pt, f, state, .06f * M_PI);
@@ -76,19 +82,22 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
     f.w = PlaneOffsetAtDepth(c, pt, f.w, f);
   }
   b.planes[i] = f;
-  float cost =
+  const float photo =
       InitialCostAndSupport<Capacity, Masked>(src->images, src->cameras, pt, f, b.selected + i, p);
+  float cost = photo;
   if constexpr (Masked) {
     // A textureless pixel with a photometrically verified plane can only keep its
     // previous evidence if other depth maps agree with the extrapolation here.
     if (p.ext_diffuse && p.geom_consistency && p.has_initial_cost && !weak_prev && !prefer_ext &&
-        !b.selected[i] && p.reference[i].w < 1e-5f && b.cost[i] < kDiffusionDonorCost) {
+        !b.selected[i] && p.reference[i].w < 1e-5f && previous < kDiffusionDonorCost) {
       b.selected[i] = DiffusedPlaneSupport(src, pt, f, p);
-      if (b.selected[i]) cost = b.cost[i];
+      if (b.selected[i]) cost = previous;
     }
   }
   b.cost[i] = cost;
-  b.previous[i] = b.cost[i];
+  // An inherited flat-patch score may already contain geometry. It can retain
+  // verified support, but must not masquerade as a new local NCC measurement.
+  b.previous[i] = protect ? photo : cost;
   SaveUniformState(rng, b.random[i]);
 }
 
@@ -99,7 +108,7 @@ __device__ int2 CheckerboardPixel(int color) {
 
 template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
 __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, PatchMatchParams p,
-                                                       int iter, int color) {
+                                                       int iter, int color, bool protect) {
   ReferenceTile tile;
   if constexpr (CachedGray) {
     extern __shared__ float reference_gray[];
@@ -116,10 +125,23 @@ __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, P
   }
   PropagateAndRefine<Capacity, CachedGray, UseExtPrior, ApdTaps>(
       src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost, b.planes, b.cost,
-      b.previous, b.random, b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile);
+      b.previous, b.random, b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile,
+      protect);
 }
 __global__ void FilterDepth(Inputs* src, Buffers b, int color) {
   MedianFilterDepth(src->cameras, b.planes, b.cost, CheckerboardPixel(color));
+}
+template <int Threads>
+__global__ void FilterConvergedPlanes(const Inputs* src, Buffers b, PatchMatchParams p, int color) {
+  const int2 pt = CheckerboardPixel(color);
+  const Lens& c = src->cameras[0];
+  if (pt.x >= c.width || pt.y >= c.height) return;
+  __shared__ float sorted[kMedianTaps * Threads];
+  const int lane = threadIdx.y * blockDim.x + threadIdx.x;
+  MedianFilterPlane<Threads>(c, pt.x, pt.y, b.planes, b.previous, b.cost, b.selected,
+                             p.ext_edge_mask ? b.ext_meta : nullptr, p.ext_depth_edge_rel,
+                             sorted + lane,
+                             [&](float4 plane) { return DepthFromPlane(c, plane, pt); });
 }
 // A zero mask and no photometric support must not become a depth measurement.
 // Optionally fill high-confidence weak-texture pixels from the aligned external prior

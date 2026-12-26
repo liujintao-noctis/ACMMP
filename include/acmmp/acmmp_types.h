@@ -150,6 +150,11 @@ struct Options {
     float dedup_cell_scale = 0.f;   // Radius in pixel footprints. Zero selects one footprint.
     float dedup_normal_deg = 35.f;  // Only merge surfaces with more closely aligned normals.
   } fusion;
+
+  // Protect converged planes by default for compact APD. Set the second flag as
+  // well to opt into the same policy with legacy 25-tap APD or without APD.
+  bool ext_protect_converged = true;
+  bool ext_protect_legacy = false;
 };
 
 struct ViewStatistics {

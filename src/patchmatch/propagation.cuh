@@ -55,11 +55,12 @@ template <int Capacity, bool CachedGray, bool UseExtPrior = false, int ApdTaps =
 __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
                                    const cudaTextureObject_t* depths, const Lens* cameras,
                                    const float4* plane_hypotheses, const float* costs,
-                                   float4* updated, float* new_costs, const float* pre_costs,
+                                   float4* updated, float* new_costs, float* pre_costs,
                                    UniformState* rand_states, unsigned int* selected_views,
                                    float4* prior_planes, unsigned int* plane_masks, const int2 p,
                                    const PatchMatchParams params, const int iter,
-                                   const ReferenceTile& tile) {
+                                   const ReferenceTile& tile, bool protect_converged) {
+  const bool protect = UseExtPrior && protect_converged;
   int width = cameras[0].width;
   int height = cameras[0].height;
   if (p.x >= width || p.y >= height) {
@@ -85,21 +86,22 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
 
   // Multi-hypothesis Joint View Selection
   float view_weights[Capacity] = {0.0f};
-  float view_selection_priors[Capacity] = {0.0f};
+  // Turn each view-selection prior into its sampling probability in place.
+  // Reusing the array saves Capacity floats per thread in the update hot loop.
+  float sampling_probs[Capacity] = {0.0f};
   int neighbor_positions[4] = {center - width, center + width, center - 1, center + 1};
   for (int i = 0; i < 4; ++i) {
     if (positions[2 * i] >= 0) {
       for (int j = 0; j < params.num_images - 1; ++j) {
         if (IsViewSet(selected_views[neighbor_positions[i]], j) == 1) {
-          view_selection_priors[j] += 0.9f;
+          sampling_probs[j] += 0.9f;
         } else {
-          view_selection_priors[j] += 0.1f;
+          sampling_probs[j] += 0.1f;
         }
       }
     }
   }
 
-  float sampling_probs[Capacity] = {0.0f};
   float cost_threshold = 0.8 * expf((iter) * (iter) / (-90.0f));
   for (int i = 0; i < params.num_images - 1; i++) {
     float count = 0;
@@ -115,12 +117,13 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
         count_false++;
       }
     }
+    float probability = 0.f;
     if (count > 2 && count_false < 3) {
-      sampling_probs[i] = tmpw / count;
+      probability = tmpw / count;
     } else if (count_false < 3) {
-      sampling_probs[i] = expf(cost_threshold * cost_threshold / (-0.32f));
+      probability = expf(cost_threshold * cost_threshold / (-0.32f));
     }
-    sampling_probs[i] = sampling_probs[i] * view_selection_priors[i];
+    sampling_probs[i] = probability * sampling_probs[i];
   }
 
   if (!TransformPDFToCDF(sampling_probs, params.num_images - 1)) return;
@@ -154,24 +157,21 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
       final_costs[i] = FLT_MAX;
       continue;
     }
+    MatchScore candidate;
     for (int j = 0; j < params.num_images - 1; ++j) {
-      if (view_weights[j] > 0) {
-        if (params.geom_consistency) {
-          final_costs[i] += view_weights[j] * (cost_array[i][j] +
-                                               0.2f * GeometricConsistencyCost(
-                                                          depths[j + 1], cameras[0], cameras[j + 1],
-                                                          plane_hypotheses[positions[i]], p));
-        } else {
-          final_costs[i] += view_weights[j] * cost_array[i][j];
-        }
-      }
+      if (view_weights[j] == 0.f) continue;
+      // Same objective as the center and refinement. Only reduce NCC separately
+      // for the winning neighbor below, using the existing per-view samples.
+      candidate.Add<false>(view_weights[j], cost_array[i][j], depths, cameras, j + 1,
+                           plane_hypotheses[positions[i]], p, params.geom_consistency, false);
     }
-    final_costs[i] /= weight_norm;
+    final_costs[i] = candidate.total / weight_norm;
   }
 
   const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
-  float cost_now = 0.0f;
+  MatchScore best;
+  float& cost_now = best.total;
   unsigned int support = 0;
   for (int i = 0; i < params.num_images - 1; ++i) {
     if (view_weights[i] == 0) continue;
@@ -179,15 +179,10 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
         images[0], cameras[0], images[i + 1], cameras[i + 1], i + 1, p, plane_hypotheses[center],
         params, tile);
     if (ncc < 2.f) SetViewBit(support, i);
-    if (params.geom_consistency) {
-      cost_now += view_weights[i] *
-                  (ncc + 0.2f * GeometricConsistencyCost(depths[i + 1], cameras[0], cameras[i + 1],
-                                                         plane_hypotheses[center], p));
-    } else {
-      cost_now += view_weights[i] * ncc;
-    }
+    best.Add<false>(view_weights[i], ncc, depths, cameras, i + 1, plane_hypotheses[center], p,
+                    params.geom_consistency, protect);
   }
-  cost_now /= weight_norm;
+  best.Normalize(weight_norm, params.geom_consistency, protect);
   float4 plane_hypotheses_now = plane_hypotheses[center];
   float depth_now = DepthFromPlane(cameras[0], plane_hypotheses[center], p);
   float restricted_cost = 0.0f;
@@ -198,7 +193,8 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
   if constexpr (UseExtPrior) {
     if (params.use_ext_prior && params.ext_meta != nullptr && params.ext_prior != nullptr) {
       const float4 em = params.ext_meta[center];
-      if (em.x > 0.05f && em.z >= params.depth_min && em.z <= params.depth_max) {
+      if (em.x > 0.05f && em.z >= params.depth_min && em.z <= params.depth_max &&
+          (!protect || em.y < 0.5f)) {
         const float var_ref = params.reference[center].w;
         const float tex_weak =
             fmaxf(0.0f, fminf(1.0f, 1.0f - var_ref / params.ext_low_tex_var));
@@ -222,6 +218,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
 
     for (int i = 0; i < 8; i++) {
       if (positions[i] >= 0) {
+        if (protect && !ImprovesDataCost(final_costs[i], cost_now)) continue;
         float depth_now = DepthFromPlane(cameras[0], plane_hypotheses[positions[i]], p);
         float depth_diff = depth_now - depth_prior;
         float angle_cos = Vec3DotVec3(prior_planes[center], plane_hypotheses[positions[i]]);
@@ -261,6 +258,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
       const float beta = 0.18f;
       for (int i = 0; i < 8; ++i) {
         if (positions[i] >= 0) {
+          if (protect && !ImprovesDataCost(final_costs[i], cost_now)) continue;
           const float cand_z = DepthFromPlane(cameras[0], plane_hypotheses[positions[i]], p);
           restricted_final_costs[i] =
               expf(-final_costs[i] * final_costs[i] / beta) *
@@ -287,7 +285,8 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
     } else if (positions[min_cost_idx] >= 0) {
       float depth_before = DepthFromPlane(cameras[0], plane_hypotheses[positions[min_cost_idx]], p);
       if (depth_before >= params.depth_min && depth_before <= params.depth_max &&
-          final_costs[min_cost_idx] < cost_now) {
+          (protect ? ImprovesDataCost(final_costs[min_cost_idx], cost_now)
+                   : final_costs[min_cost_idx] < cost_now)) {
         depth_now = depth_before;
         plane_hypotheses_now = plane_hypotheses[positions[min_cost_idx]];
         cost_now = final_costs[min_cost_idx];
@@ -308,17 +307,33 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
 
   if (accepted_neighbor >= 0) {
     support = 0;
-    for (int j = 0; j < params.num_images - 1; ++j)
-      if (view_weights[j] > 0 && cost_array[accepted_neighbor][j] < 2.f) SetViewBit(support, j);
+    // Only the winning neighbor needs a second reduction. Its NCC values are
+    // already in cost_array, so this requires no extra NCC evaluations or per-view storage.
+    float photo = 0.f;
+    for (int j = 0; j < params.num_images - 1; ++j) {
+      if (view_weights[j] == 0.f) continue;
+      const float ncc = cost_array[accepted_neighbor][j];
+      if (ncc < 2.f) SetViewBit(support, j);
+      if (protect && params.geom_consistency) photo += view_weights[j] * ncc;
+    }
+    if (protect) best.photo = params.geom_consistency ? photo / weight_norm : cost_now;
   }
 
   RefinePlane<CachedGray, UseExtPrior, ApdTaps>(
-      images, depths, cameras, &plane_hypotheses_now, &depth_now, &cost_now, &state, view_weights,
-      weight_norm, prior_planes, plane_masks, &restricted_cost, support, p, params, tile, ext_alpha,
-      ext_z, ext_plane);
+      images, depths, cameras, &plane_hypotheses_now, &depth_now, &best, &state, view_weights,
+      weight_norm, prior_planes, plane_masks, &restricted_cost, support, p, params, tile, protect,
+      ext_alpha, ext_z, ext_plane);
 
   SaveUniformState(state, rand_states[center]);
-  if (!params.hierarchy || cost_now < pre_costs[center] - 0.1f ||
+  // Only legacy fine-scale photo/prior passes use the absolute 0.1 gate.
+  // Their initial top-k cost is not comparable to this sampled view set. In
+  // protected passes each replacement already beat the re-scored incumbent on
+  // these exact views (ImprovesDataCost), including small 0.02--0.08 gains.
+  if (protect) {
+    if (!support) return;  // Preserve verified diffusion evidence on flat patches.
+    pre_costs[center] = best.photo;
+  }
+  if (protect || !params.hierarchy || cost_now < pre_costs[center] - 0.1f ||
       (use_ext && ext_alpha > 0.25f && pre_costs[center] > params.ext_cost_thresh &&
        cost_now < pre_costs[center])) {
     // Commit the pixel as one unit, including after refinement. A rejected

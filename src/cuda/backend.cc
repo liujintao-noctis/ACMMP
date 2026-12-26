@@ -63,6 +63,8 @@ struct Workspace {
   std::vector<Texture*> leases;
   size_t pixels = 0, view_index = 0;
   bool has_ext = false, has_apd = false;
+  int reference_level = -1;
+  uint32_t reference_id = 0;
   Pass pass{};
   explicit Workspace(size_t n, int views, bool use_ext, bool use_apd, int apd_k)
       : device(1),
@@ -192,7 +194,7 @@ class Engine final : public Backend {
     for (auto& t : textures_)
       if (!t->image) t->key = nullptr;
   }
-  void Submit(int slot, const Job& job) override {
+  void Submit(int slot, Job job) override {
     auto& w = *slots_[slot];
     auto s = w.stream.id;
     auto& o = options_;
@@ -205,6 +207,16 @@ class Engine final : public Backend {
     view.initial_top_k = InitialTopK(o.top_k, view.source_count);
     const auto& ref = job.lenses[0];
     size_t n = w.pixels = size_t(ref.width) * ref.height;
+    const bool use_ext = o.use_external_prior && w.has_ext && job.external;
+    const bool use_apd = use_ext && o.external_prior_apd && w.has_apd;
+    const bool has_cost = job.HasInitialCost(use_ext);
+    job.protect_converged = use_ext && ProtectConverged(o);
+    // A slot is resubmitted only after Complete. Images, priors and lens parameters
+    // are immutable for this ID within one level. Never share device pointers across slots.
+    job.reuse_reference = w.reference_level == job.level && w.reference_id == job.id;
+    const auto* packed = use_ext && !job.reuse_reference
+                             ? &job.prior_cache->Get(job.view_index, *job.external, ref, o)
+                             : nullptr;
     float* transfer = w.transfers.ptr;
     float* staged = transfer + (w.has_ext ? 18 : 10) * capacity_;
     w.begin.Record(s);
@@ -227,21 +239,17 @@ class Engine final : public Backend {
       bool upsample = job.initial && (job.prev_w != ref.width || job.prev_h != ref.height);
       if (job.initial)
         upload(upsample ? b.snapshot : b.planes, job.initial, size_t(job.prev_w) * job.prev_h * 4);
+      // History belongs to this view and generation, even for non-APD and legacy APD.
+      // The same-size Delaunay input also goes through this single upload.
+      if (has_cost)
+        upload(upsample ? b.snapshot_cost : b.cost, job.cost, size_t(job.prev_w) * job.prev_h);
       if (job.prior) {
-        upload(b.cost, job.cost, n);
         upload(b.prior, job.prior->planes.data(), 4 * n);
         upload(b.mask, job.prior->mask.data(), n);
       }
-      const bool use_ext = o.use_external_prior && w.has_ext && job.ext_prior && job.ext_meta;
-      const bool use_apd = use_ext && o.external_prior_apd && w.has_apd;
-      const bool compact = use_apd && o.apd_taps != 25;
-      if (use_ext) {
-        // A stream slot can hold a different view's costs. Transfer this view's own
-        // costs and resample them with the same weights as its planes on a scale change.
-        if ((compact || o.external_prior_diffuse) && job.initial && job.cost && !job.prior)
-          upload(upsample ? b.snapshot_cost : b.cost, job.cost, size_t(job.prev_w) * job.prev_h);
-        upload(b.ext_prior, job.ext_prior, 4 * n);
-        upload(b.ext_meta, job.ext_meta, 4 * n);
+      if (packed) {
+        upload(b.ext_prior, packed->planes.data(), 4 * n);
+        upload(b.ext_meta, packed->meta.data(), 4 * n);
       }
       unsigned long long seed = o.random_seed;
       for (unsigned x : {job.id, unsigned(job.level), unsigned(job.round), unsigned(job.pass)})
@@ -272,7 +280,7 @@ class Engine final : public Backend {
                               o.external_prior_completion_conf,
                               use_ext ? b.ext_prior : nullptr,
                               use_ext ? b.ext_meta : nullptr,
-                              job.initial != nullptr && job.cost != nullptr,
+                              has_cost,
                               o.apd_max_radius,
                               ApdAnchorLimit(o, job.final_level),
                               o.apd_strong_var,
@@ -294,7 +302,10 @@ class Engine final : public Backend {
       CUDA_TRY(cudaMemcpyAsync(w.transfers.ptr + 4 * n, b.cost, n * sizeof(float),
                                cudaMemcpyDeviceToHost, s));
       w.done.Record(s);
+      w.reference_level = job.level;
+      w.reference_id = job.id;
     } catch (...) {
+      w.reference_level = -1;
       cudaStreamSynchronize(s);
       for (auto* t : w.leases) --t->refs;
       w.leases.clear();

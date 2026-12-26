@@ -355,10 +355,15 @@ __device__ void ProjectWorldToCamera(const float3 PointX, const Lens camera, flo
 template <bool Refinement = false>
 __device__ float GeometricConsistencyCost(const cudaTextureObject_t depth_image,
                                           const Lens ref_camera, const Lens src_camera,
-                                          const float4 plane_hypothesis, const int2 p) {
+                                          const float4 plane_hypothesis, const int2 p,
+                                          bool match_propagation = false) {
   const float max_cost = 3.0f;
 
-  float depth = DepthFromPlane<Refinement>(ref_camera, plane_hypothesis, p);
+  // Legacy refinement rounds Z separately. Protected candidates must use the
+  // exact same ray arithmetic as the incumbent, including near pixel boundaries.
+  float depth = Refinement && !match_propagation
+                    ? DepthFromPlane<true>(ref_camera, plane_hypothesis, p)
+                    : DepthFromPlane(ref_camera, plane_hypothesis, p);
   if (!(depth > 0.f) || !isfinite(depth)) return max_cost;
   float3 forward_point = BackprojectToWorld(p.x, p.y, depth, ref_camera);
 
@@ -387,5 +392,31 @@ __device__ float GeometricConsistencyCost(const cudaTextureObject_t depth_image,
   const float diff_row = p.y - backward_point.y;
   return min(max_cost, sqrt(diff_col * diff_col + diff_row * diff_row));
 }
+
+// One additional scalar, never a second per-view array. The combined score
+// decides the winner and is reported to fusion. Keep its NCC component for
+// photometric donor selection, independent of reprojection error in pixels.
+struct MatchScore {
+  float total = 0.f, photo = 0.f;
+
+  template <bool Refinement>
+  __device__ __forceinline__ void Add(float weight, float ncc, const cudaTextureObject_t* depths,
+                                      const Lens* cameras, int source, float4 plane, int2 pixel,
+                                      bool geometry, bool protect) {
+    if (geometry) {
+      if (protect) photo += weight * ncc;
+      total += weight * (ncc + 0.2f * GeometricConsistencyCost<Refinement>(
+                                          depths[source], cameras[0], cameras[source], plane, pixel,
+                                          protect));
+    } else {
+      total += weight * ncc;
+    }
+  }
+
+  __device__ __forceinline__ void Normalize(float weight, bool geometry, bool protect) {
+    total /= weight;
+    if (protect) photo = geometry ? photo / weight : total;
+  }
+};
 
 }  // namespace acmmp::detail
