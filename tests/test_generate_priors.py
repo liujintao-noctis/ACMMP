@@ -1,0 +1,343 @@
+"""CPU regressions for prior alignment, geometry and streaming I/O. No torch/GT."""
+import argparse
+import struct
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from pathlib import Path
+from threading import get_ident
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import generate_priors as gp
+
+
+def options(mode="da3_analytic", *extra):
+    return gp.parse_args(["--scene", "scene", "--out", "output", "--mode", mode, *extra])
+
+
+def make_view(src=(160, 120), dst=(160, 120)):
+    K = np.array([[170., 0., 74.2], [0., 158., 61.4], [0., 0., 1.]])
+    return gp.View(7, Path("00000007.jpg"), K, np.eye(4), 0.2, 15., src, dst)
+
+
+class LocalAffineTest(unittest.TestCase):
+    def test_warp_outliers_and_unseen_points(self):
+        rng = np.random.default_rng(22)
+        w, h = 321, 241
+        y, x = np.mgrid[:h, :w]
+        u, v = x / (w - 1), y / (h - 1)
+        pred = rng.uniform(0.5, 3.5, x.shape).astype(np.float32)
+        # Includes a cross term and a change of slope at a grid line.
+        scale = 1.6 + 0.4*u - 0.25*v + 0.12*u*v
+        shift = 0.18 + 0.22*abs(v - 0.5) - 0.13*u
+        truth = scale * pred + shift
+        sampled = rng.choice(x.size, 4200, replace=False)
+        train, heldout = sampled[:3200], sampled[3200:]
+        p = pred.flat[train]
+        z = truth.flat[train] + rng.normal(0, 0.004, len(train))
+        z[::7] *= 3.5
+        z[1::17] *= 0.25
+        model = gp.fit_local_affine(p, z, x.flat[train], y.flat[train], (w, h))
+        self.assertEqual(model.field.shape, (2, 3, 4))
+        self.assertGreater(model.field[0].min(), 0)
+        out = model.apply(pred)
+        # Grid expansion and the sparse evaluator must have identical centers.
+        sparse = model.predict(pred.flat[heldout], x.flat[heldout], y.flat[heldout], (w, h))
+        np.testing.assert_allclose(sparse, out.flat[heldout], atol=2e-6)
+        rel = np.abs(sparse / truth.flat[heldout] - 1)
+        global_rel = np.abs((pred * model.scale + model.shift) / truth - 1)
+        self.assertLess(np.median(rel), 0.003)
+        self.assertLess(np.percentile(rel, 95), 0.007)
+        self.assertLess(np.median(rel), 0.1 * np.median(global_rel))
+
+    def test_missing_support_and_sparse_fallback(self):
+        rng = np.random.default_rng(3)
+        u, v = rng.uniform(0, 15, 800), rng.uniform(0, 119, 800)
+        p = rng.uniform(0.5, 2.0, len(u))
+        z = p * (1.6 + 0.3 * v / 119) + 0.1
+        z[0], p[1] = np.nan, 0
+        model = gp.fit_local_affine(p, z, u, v, (160, 120), grid=(8, 6))
+        # The opposite edge has no observations. The global prior should dominate.
+        np.testing.assert_allclose(model.field[0, :, -1], model.scale, atol=0.002)
+        np.testing.assert_allclose(model.field[1, :, -1], model.shift, atol=0.002)
+        small = gp.fit_local_affine(p[:25], z[:25], u[:25], v[:25], (160, 120))
+        self.assertIsNone(small.field)
+        self.assertEqual((small.scale, small.shift), gp.robust_affine_align(p[:25], z[:25])[:2])
+        empty = gp.fit_local_affine(p[:2], z[:2], u[:2], v[:2], (160, 120))
+        np.testing.assert_array_equal(empty.apply(p), p)
+
+    def test_validation_split_does_not_train_on_test_targets(self):
+        view = make_view()
+        args = options("da3_analytic", "--holdout-fraction", "0.2")
+        rng = np.random.default_rng(109)
+        raw = rng.uniform(1, 2, (120, 160)).astype(np.float32)
+        x, y = rng.integers(160, size=800), rng.integers(120, size=800)
+        z = raw[y, x] * (1.0 + 0.3*x/160) + 0.2
+        first = gp.align_depth(raw, view, (x, y, z), args)[-1]
+        test = np.random.default_rng(args.holdout_seed + view.vid).permutation(800)[:160]
+        z[test] *= 2
+        second = gp.align_depth(raw, view, (x, y, z), args)[-1]
+        self.assertEqual(first["n_train"], 640)
+        self.assertEqual(first["n_heldout"], 160)
+        self.assertEqual(first["train_med_rel_err"], second["train_med_rel_err"])
+        self.assertLess(first["heldout_med_rel_err"], 0.003)
+        self.assertGreater(second["heldout_med_rel_err"], 0.48)
+
+    def test_legacy_defaults_and_grid_parser(self):
+        for mode in ("da3", "da3_moge", "moge"):
+            self.assertEqual(options(mode).align, "affine")
+        self.assertEqual(options().align, "local_affine")
+        fast = options("da3_moge_fast")
+        self.assertEqual((fast.moge_batch_size, fast.moge_max_edge, fast.moge_tokens), (4, 504, 512))
+        self.assertEqual(options().local_grid, (4, 3))
+        self.assertEqual(gp.parse_grid("20x15"), (20, 15))
+        for bad in ("4", "1x4", "4x-1", "100000x100000"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                gp.parse_grid(bad)
+
+
+class GeometryTest(unittest.TestCase):
+    def test_perspective_plane_orientation(self):
+        K = make_view().K
+        v, u = np.mgrid[:120, :160]
+        rx, ry = (u-K[0, 2])/K[0, 0], (v-K[1, 2])/K[1, 1]
+        plane = np.array([0.31, -0.12, 1.])
+        d = 2.4 / (plane[0]*rx + plane[1]*ry + plane[2])
+        normal = gp.depth_to_normal(d, K)
+        np.testing.assert_allclose(np.linalg.norm(normal, axis=-1), 1, atol=1e-6)
+        toward = np.sum(normal * np.stack((rx, ry, np.ones_like(rx)), axis=-1), axis=2)
+        self.assertTrue((toward < 0).all())
+        expected = -plane / np.linalg.norm(plane)
+        self.assertLess(np.max(np.abs(normal[5:-5, 5:-5] - expected)), 0.001)
+        self.assertFalse(gp.compute_depth_edges(d).any())
+
+    def test_step_edges_and_invalid_pixels(self):
+        depth = np.ones((120, 160), dtype=np.float32)
+        depth[:, 80:] = 2
+        depth[8, 8:11] = (0, np.nan, np.inf)
+        edge = gp.compute_depth_edges(depth)
+        self.assertEqual(edge.dtype, np.uint8)
+        self.assertTrue((edge[:, 78:82] == 255).all())
+        self.assertEqual(np.count_nonzero(edge), 120 * 4)
+        normal = gp.depth_to_normal(depth, make_view().K)
+        self.assertTrue(np.isfinite(normal).all())
+        np.testing.assert_allclose(normal[..., 2], -1, atol=1e-6)
+        depth[:] = 0
+        self.assertFalse(gp.compute_depth_edges(depth).any())
+        np.testing.assert_array_equal(gp.depth_to_normal(depth, make_view().K)[..., 2], -1)
+
+    def test_max_edge_and_pixel_centers(self):
+        self.assertEqual(gp.target_size((1600, 1200), 0), (1600, 1200))
+        self.assertEqual(gp.target_size((1600, 1200), 1000), (1000, 750))
+        self.assertEqual(gp.target_size((640, 480), 1000), (640, 480))
+        self.assertEqual(gp.target_size((5, 8), 4), (3, 4))
+        view = make_view((161, 121), (100, 75))
+        ratios = np.array(view.size) / view.original
+        ray = np.array([0.25, -0.23, 1])
+        expected = ((view.K @ ray)[:2] + 0.5) * ratios - 0.5
+        np.testing.assert_allclose((view.output_K @ ray)[:2], expected)
+        y, x = np.mgrid[:75:4, :100:5]
+        orig = (np.stack((x, y), axis=-1) + 0.5) / ratios - 0.5
+        raw = np.random.default_rng(1).uniform(0.5, 2, (75, 100)).astype(np.float32)
+        obs = (orig[..., 0].ravel(), orig[..., 1].ravel(), 1.75 * raw[y, x].ravel() + 0.25)
+        out, _, _, metrics = gp.align_depth(raw, view, obs, options("da3"))
+        np.testing.assert_allclose(out, 1.75 * raw + 0.25, atol=1e-6)
+        self.assertLess(metrics["med_rel_err"], 1e-6)
+
+    def test_thin_edges_survive_resizing(self):
+        mask = np.zeros((30, 40), np.uint8)
+        mask[:, 17] = 255
+        small = gp.resize_edges(mask, (8, 6))
+        self.assertTrue((small[:, 3] == 255).all())
+        self.assertEqual(np.count_nonzero(small), 6)
+        grown = gp.resize_edges(small, (40, 30))
+        self.assertTrue((grown[:, 17] == 255).all())
+        self.assertEqual(set(np.unique(grown)), {0, 255})
+
+
+class PipelineTest(unittest.TestCase):
+    def test_calibration_field_does_not_create_normal_seams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = options()
+            args.out = Path(tmp)
+            view = make_view()
+            depth = np.ones((60, 80), np.float32)
+            y, x = np.mgrid[:120:5, :160:5].reshape(2, -1)
+            obs = (x, y, 2 + 0.25 * np.abs(x / 159 - 0.5))
+            gp._post_da3(view, [(depth, depth)], args, {view.vid: obs}, False)
+            z = gp.read_dmb(args.out / "00000007_depth.dmb")
+            normal = gp.read_dmb(args.out / "00000007_normal.dmb")
+            self.assertGreater(np.ptp(z), 0.06)
+            np.testing.assert_allclose(normal[..., 2], -1, atol=1e-6)
+
+    def test_fast_moge_loads_on_worker_but_moves_on_producer(self):
+        events = []
+        view = make_view()
+        depth = np.ones((30, 40), np.float32)
+        conf = np.linspace(0, 1, depth.size, dtype=np.float32).reshape(depth.shape)
+
+        class FakeModel:
+            @classmethod
+            def from_pretrained(cls, name):
+                events.append(("load", name, get_ident()))
+                obj = cls()
+                obj.name = name
+                return obj
+
+            def to(self, device):
+                events.append(("move", self.name, get_ident()))
+                return self
+
+            def eval(self):
+                return self
+
+        torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None))
+        args = options("da3_moge_fast", "--workers", "1")
+        with (tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool,
+              patch.dict(sys.modules, torch=torch),
+              patch.object(gp, "da3_class", return_value=FakeModel),
+              patch.object(gp, "moge_class", return_value=FakeModel),
+              patch.object(gp, "run_da3_chunks", return_value=[(view, [(depth, conf)])]),
+              patch.object(gp, "run_moge", return_value=[(view, depth)])):
+            args.out = Path(tmp)
+            stats, times = gp.generate([view], pool.submit(dict), args, pool, SimpleNamespace(type="cpu"))
+            self.assertEqual(stats[0]["view_id"], view.vid)
+            self.assertIn("moge_cpu_load_sec", times)
+            self.assertEqual(len(list(args.out.glob("*.dmb"))), 3)
+        operations = {(op, name): tid for op, name, tid in events}
+        self.assertNotEqual(operations["load", args.moge_model], get_ident())
+        self.assertEqual(operations["move", args.moge_model], get_ident())
+        self.assertEqual(operations["move", args.da3_model], get_ident())
+
+    def test_colmap_tracks_and_pixel_convention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "selection").mkdir()
+            (root / "selection/mapping.csv").write_text("colmap_id,output_id\n11,7\n")
+            # Include a large non-contiguous point ID, a rejected two-view
+            # track, an untriangulated observation and a point behind the camera.
+            point_ids = list(range(19)) + [2**40, 22, 23]
+            with (root / "points3D.bin").open("wb") as f:
+                f.write(struct.pack("<Q", len(point_ids)))
+                for pid in point_ids:
+                    length = 2 if pid == 22 else 3
+                    z = -5 if pid == 23 else 2
+                    f.write(struct.pack("<QdddBBBdQ", pid, 0, 0, z, 0, 0, 0, 0.5, length))
+                    f.write(bytes(8 * length))
+            with (root / "images.bin").open("wb") as f:
+                f.write(struct.pack("<Qi7di", 1, 11, 1, 0, 0, 0, 0, 0, 1, 42))
+                f.write(b"frame.jpg\x00")
+                f.write(struct.pack("<Q", len(point_ids) + 1))
+                for i, pid in enumerate(point_ids + [-1]):
+                    f.write(struct.pack("<ddq", i + 0.5, 4.5, pid))
+            u, v, z = gp.load_colmap_sparse(root, root, [7])[7]
+            np.testing.assert_array_equal(u, np.arange(20))
+            np.testing.assert_array_equal(v, 4)
+            np.testing.assert_array_equal(z, 3)
+
+    def test_scaled_master_anchors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = options("da3", "--master-run", tmp)
+            view = make_view(dst=(80, 60))
+            maps = root / "2333_00000007"
+            raw = np.random.default_rng(45).uniform(0.6, 1.8, (60, 80)).astype(np.float32)
+            gt = 2 * raw + 0.3
+            gp.write_dmb(maps / "depths_geom.dmb", gt)
+            gp.write_dmb(maps / "costs.dmb", np.zeros_like(raw))
+            out, _, _, metrics = gp.align_depth(raw, view, None, args)
+            np.testing.assert_allclose(out, gt, atol=1e-6)
+            self.assertEqual(metrics["n_sparse"], 800)
+
+    def test_chunk_overlap_and_mixed_size_batches(self):
+        args = options("da3_analytic", "--chunk-size", "4", "--stride", "2")
+        views = [make_view() for _ in range(7)]
+        for i, view in enumerate(views):
+            view.vid = i
+        calls = []
+
+        def infer(image, **kwargs):
+            calls.append(len(image))
+            depth = np.full((len(image), 5, 6), len(calls), np.float32)
+            return SimpleNamespace(depth=depth, conf=None)
+
+        # No model or torch installation is needed to exercise the scheduler.
+        with patch.dict(sys.modules, torch=SimpleNamespace(no_grad=nullcontext)):
+            groups = gp.run_da3_chunks(SimpleNamespace(inference=infer), views, args)
+            delivered = [(v.vid, [d[0, 0] for d, _ in pairs]) for v, pairs in groups]
+        self.assertEqual(calls, [4, 4, 3])
+        self.assertEqual(delivered, [(0, [1]), (1, [1]), (2, [1, 2]), (3, [1, 2]),
+                                     (4, [2, 3]), (5, [2, 3]), (6, [3])])
+        views[5].original = (120, 160)
+        batches = list(gp._moge_batches(views, 4, 100))
+        self.assertEqual([len(b) for b in batches], [4, 1, 1, 1])
+        self.assertEqual(batches[2][0][1], (75, 100))
+
+    def test_target_resolution_outputs_and_legacy_scene(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = options("da3_moge_fast")
+            args.out = root / "priors"
+            view = make_view(dst=(80, 60))
+            view.path = root / "00000007.png"
+            image = np.random.default_rng(8).integers(0, 255, (120, 160, 3), dtype=np.uint8)
+            self.assertTrue(cv2.imwrite(str(view.path), image))
+            (root / "cams").mkdir()
+            (root / "pair.txt").write_text("1\n7\n0\n")
+            (root / "cams/00000007_cam.txt").write_text(
+                "extrinsic\n" + " ".join(map(str, view.T_cw.flat)) +
+                "\nintrinsic\n" + " ".join(map(str, view.K.flat)) + "\n0.1 0.05 192 10\n")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                gp.export_resized_scene(root, root/"matching", [view], pool)
+            scaled = gp.read_view(root/"matching", 7, 0)
+            self.assertEqual(scaled.size, view.size)
+            np.testing.assert_allclose(scaled.K, view.output_K)
+            np.testing.assert_array_equal(cv2.imread(str(scaled.path)), cv2.resize(image, view.size))
+
+            depth = np.ones((30, 40), np.float32)
+            depth[:, 20:] *= 2
+            conf = np.linspace(0.1, 0.9, depth.size).reshape(depth.shape)
+            pairs = [(depth, conf), (2*depth, conf)]
+            saved = gp._post_da3(view, pairs, args, {}, True)
+            other = np.ones_like(depth)
+            other[15:] *= 3
+            gp._post_moge(view, other, args, {}, saved, (0.1, 0.9))
+            for kind, shape in (("depth", (60, 80)), ("normal", (60, 80, 3)), ("conf", (60, 80))):
+                arr = gp.read_dmb(args.out / f"00000007_{kind}.dmb")
+                self.assertEqual(arr.shape, shape)
+                self.assertTrue(np.isfinite(arr).all())
+                if kind == "depth":
+                    np.testing.assert_allclose(arr, 1.5 * cv2.resize(depth, view.size))
+                if kind == "conf":
+                    self.assertTrue(((arr >= 0) & (arr <= 1)).all())
+            edge = cv2.imread(str(args.out/"00000007_edge.png"), cv2.IMREAD_GRAYSCALE)
+            self.assertEqual(edge.shape, (60, 80))
+            self.assertTrue(edge[:, 40].all() and edge[30, :].all())
+            self.assertFalse(edge[0, 0])
+
+    def test_bounded_ordered_map_and_error_propagation(self):
+        requested = []
+
+        def stream():
+            for i in range(25):
+                requested.append(i)
+                yield (i,)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            iterator = gp._bounded_map(pool, 4, lambda i: i*i, stream())
+            self.assertEqual(next(iterator), 0)
+            self.assertLessEqual(len(requested), 5)
+            self.assertEqual(list(iterator), [i*i for i in range(1, 25)])
+            with self.assertRaises(ZeroDivisionError):
+                list(gp._bounded_map(pool, 2, lambda i: 1/i, [(1,), (0,), (2,)]))
+
+
+if __name__ == "__main__":
+    unittest.main()

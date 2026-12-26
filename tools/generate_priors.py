@@ -1,10 +1,24 @@
 #!/usr/bin/env python3
 """Generate aligned DA3-BASE / MoGe (ViT-L) priors in ACMMP .dmb format.
 
-Supports three modes:
+Modes:
   - da3:      multi-view pose-conditioned DA3-BASE depth/conf + derived normals/edges
   - moge:     monocular MoGe ViT-L depth/normal/edge aligned per view to sparse points
-  - da3_moge: DA3-BASE multi-view depth/conf + MoGe sharp camera normals + union edges
+  - da3_moge: DA3-BASE multi-view depth/conf + normals from MoGe v1 depth + union edges
+  - da3_analytic: DA3-BASE only with plane normals fitted before grid alignment
+  - da3_moge_fast: DA3-BASE + batched, resolution/token-capped MoGe ViT-L v1
+
+--max-edge follows LoadScene pixel centers. For loaders requiring priors at the
+input image size, use --resized-scene NEW_DIR and pass NEW_DIR to --input.
+--holdout-fraction runs an independent train-only fit for validation. The
+production maps and original median_sparse_rel_err use all available anchors.
+The default 4x3 grid suits views with a few hundred anchors. For dense
+COLMAP tracks, try --local-grid 20x15 and check the held-out errors.
+
+Stage times are additive. In da3_moge_fast, moge_sec includes only the
+unhidden part of loading plus inference. The entire host-side weight load is
+reported separately in moge_cpu_load_sec. Optional scene export is timed
+separately from total_sec.
 
 Alignment never touches GT depth maps: it uses scene sparse.csv (or COLMAP sparse/0),
 falling back to robust high-confidence (cost < 0.08) master MVS anchors if absent.
@@ -18,11 +32,14 @@ import os
 import struct
 import sys
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 
 
 def write_dmb(path: Path, arr: np.ndarray) -> None:
@@ -37,7 +54,7 @@ def write_dmb(path: Path, arr: np.ndarray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as f:
         f.write(struct.pack("<4I", 1, h, w, c))
-        f.write(np.ascontiguousarray(arr).tobytes())
+        f.write(memoryview(np.ascontiguousarray(arr)))
 
 
 def read_dmb(path: Path) -> np.ndarray:
@@ -105,7 +122,7 @@ def load_colmap_sparse(
     def read_next(fid, n, fmt):
         return struct.unpack("<" + fmt, fid.read(n))
 
-    pts3d: dict[int, np.ndarray] = {}
+    pts3d = {}
     with (colmap_dir / "points3D.bin").open("rb") as fid:
         np_ = read_next(fid, 8, "Q")[0]
         for _ in range(np_):
@@ -113,42 +130,48 @@ def load_colmap_sparse(
             tlen = read_next(fid, 8, "Q")[0]
             fid.seek(8 * tlen, 1)
             if err <= 2.0 and tlen >= 3:
-                pts3d[pid] = np.array([x, y, z], dtype=np.float64)
+                pts3d[pid] = (x, y, z)
 
-    out: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    if not pts3d:
+        return {}
+    # IDs can be sparse. Search sorted IDs without allocating max_id entries.
+    ids = np.array(sorted(pts3d), dtype=np.uint64)
+    xyz = np.array([pts3d[int(i)] for i in ids])
+    del pts3d
+    out = {}
     with (colmap_dir / "images.bin").open("rb") as fid:
         ni = read_next(fid, 8, "Q")[0]
         for _ in range(ni):
             img_id, qw, qx, qy, qz, tx, ty, tz, _cam_id = read_next(fid, 64, "idddddddi")
-            name = b""
             while True:
                 ch = fid.read(1)
                 if ch == b"\x00":
                     break
-                name += ch
+                if not ch:
+                    raise ValueError("Truncated COLMAP image name")
             n2d = read_next(fid, 8, "Q")[0]
             raw = fid.read(24 * n2d)
             vid = colmap_to_vid.get(img_id)
             if vid is None or vid not in view_ids:
                 continue
-            R = np.array([
-                [1 - 2 * qy * qy - 2 * qz * qz, 2 * qx * qy - 2 * qz * qw, 2 * qz * qx + 2 * qy * qw],
-                [2 * qx * qy + 2 * qz * qw, 1 - 2 * qx * qx - 2 * qz * qz, 2 * qy * qz - 2 * qx * qw],
-                [2 * qz * qx - 2 * qy * qw, 2 * qy * qz + 2 * qx * qw, 1 - 2 * qx * qx - 2 * qy * qy],
-            ], dtype=np.float64)
-            t = np.array([tx, ty, tz], dtype=np.float64)
-            us, vs, zs = [], [], []
-            for k in range(n2d):
-                u, v, pid = struct.unpack_from("<ddq", raw, k * 24)
-                if pid in pts3d:
-                    xc = R @ pts3d[pid] + t
-                    if xc[2] > 0:
-                        us.append(u - 0.5)
-                        vs.append(v - 0.5)
-                        zs.append(xc[2])
-            if len(zs) >= 20:
-                out[vid] = (np.array(us), np.array(vs), np.array(zs))
+            records = np.frombuffer(raw, dtype=[("u", "<f8"), ("v", "<f8"), ("id", "<u8")],
+                                    count=n2d)
+            idx = np.searchsorted(ids, records["id"]).clip(max=len(ids) - 1)
+            valid = ids[idx] == records["id"]
+            # Only the third row of T_cw is needed for camera z.
+            rz = [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)]
+            z = xyz[idx[valid]] @ rz + tz
+            front = z > 0
+            if front.sum() >= 20:
+                points = records[valid][front]
+                out[vid] = (points["u"] - 0.5, points["v"] - 0.5, z[front])
     return out
+
+
+def load_observations(args, ids):
+    sparse = load_sparse_csv(args.scene) or load_colmap_sparse(args.scene, args.colmap_dir, ids)
+    print(f"[INFO] scene={args.scene.name} views={len(ids)} sparse_views={len(sparse)}", flush=True)
+    return sparse
 
 
 def load_anchor_fallback(
@@ -167,7 +190,9 @@ def load_anchor_fallback(
     if len(xs) < 40:
         return None
     step = max(1, len(xs) // 800)
-    return xs[::step].astype(np.float64), ys[::step].astype(np.float64), depth[ys[::step], xs[::step]].astype(np.float64)
+    xs, ys = xs[::step], ys[::step]
+    return ((xs + 0.5) * w / depth.shape[1] - 0.5,
+            (ys + 0.5) * h / depth.shape[0] - 0.5, depth[ys, xs].astype(np.float64))
 
 
 def robust_scale_align(pred: np.ndarray, target: np.ndarray) -> tuple[float, float, float]:
@@ -214,49 +239,192 @@ def robust_affine_align(pred: np.ndarray, target: np.ndarray) -> tuple[float, fl
     return a, b, float(np.median(rel))
 
 
+def target_size(size: tuple[int, int], max_edge: int) -> tuple[int, int]:
+    """Use the same positive round-half-up rule as LoadScene, never enlarge."""
+    if not max_edge or max(size) <= max_edge:
+        return size
+    scale = max_edge / max(size)
+    return tuple(max(1, int(n * scale + 0.5)) for n in size)
+
+
+def scaled_intrinsics(K: np.ndarray, src: tuple[int, int], dst: tuple[int, int]) -> np.ndarray:
+    scaled = K.astype(np.float64, copy=True)
+    for axis in (0, 1):
+        ratio = dst[axis] / src[axis]
+        scaled[axis, axis] *= ratio
+        scaled[axis, 2] = (scaled[axis, 2] + 0.5) * ratio - 0.5
+    return scaled
+
+
+def _axis_weights(x, size, count):
+    q = np.clip(x / max(1, size - 1), 0, 1) * (count - 1)
+    left = np.minimum(q.astype(np.int32), count - 2)
+    return left, q - left
+
+
+def _basis(u, v, size, grid):
+    """Four non-zero entries of the bilinear basis at each observation."""
+    nx, ny = grid
+    i, x = _axis_weights(u, size[0], nx)
+    j, y = _axis_weights(v, size[1], ny)
+    indices = (j * nx + i)[:, None] + np.array([0, 1, nx, nx + 1])
+    weights = np.column_stack(((1 - x) * (1 - y), x * (1 - y), (1 - x) * y, x * y))
+    return indices, weights
+
+
+def _expand_grid(values, size):
+    # cv2.resize has a half-pixel offset for the outer nodes. Use exactly the
+    # same endpoint interpolation here as in the sparse least-squares system.
+    w, h = size
+    i, x = _axis_weights(np.arange(w), w, values.shape[1])
+    j, y = _axis_weights(np.arange(h), h, values.shape[0])
+    x, y = x.astype(np.float32), y.astype(np.float32)[:, None]
+    rows = values[:, i] * (1 - x) + values[:, i + 1] * x
+    return rows[j] * (1 - y) + rows[j + 1] * y
+
+
+@dataclass
+class Alignment:
+    scale: float
+    shift: float
+    # Vertex values are absolute slopes and intercepts, not deltas.
+    field: np.ndarray | None = None
+
+    def apply(self, depth):
+        if self.field is None:
+            return self.scale * depth + self.shift
+        size = depth.shape[::-1]
+        return _expand_grid(self.field[0], size) * depth + _expand_grid(self.field[1], size)
+
+    def predict(self, pred, u, v, size):
+        if self.field is None:
+            return self.scale * pred + self.shift
+        idx, w = _basis(u, v, size, self.field[0].shape[::-1])
+        a, b = self.field.reshape(2, -1)
+        return (w * (a[idx] * pred[:, None] + b[idx])).sum(axis=1)
+
+
+@lru_cache(maxsize=8)
+def _grid_laplacian(nx, ny):
+    """Graph Laplacian for the sum of squared differences on 4-neighbor edges."""
+    nodes = np.arange(nx * ny).reshape(ny, nx)
+    L = np.zeros((nodes.size, nodes.size))
+    for i, j in ((nodes[:, :-1], nodes[:, 1:]), (nodes[:-1], nodes[1:])):
+        L[i, j] = L[j, i] = -1
+    np.fill_diagonal(L, -L.sum(axis=1))
+    return L
+
+
+def fit_local_affine(pred, target, u, v, size, grid=(4, 3), smoothness=0.04, prior=0.004):
+    """Robustly fit two smooth correction fields around the global IRLS model.
+
+    Write z = a*p+b + (a*p)*ds + median(z)*dt. Both corrections are
+    dimensionless so the Laplacian and the global prior are unit independent.
+    Minimize a Huber loss on relative residuals. Use a symmetric depth
+    denominator to bound leverage from erroneously small or distant anchors.
+    """
+    valid = (np.isfinite(pred) & np.isfinite(target) & np.isfinite(u) & np.isfinite(v)
+             & (pred > 1e-4) & (target > 1e-4))
+    p, z = pred[valid].astype(np.float64), target[valid].astype(np.float64)
+    a, b, _ = robust_affine_align(p, z)
+    if len(p) < 30:
+        return Alignment(a, b)
+
+    nx, ny = grid
+    k = nx * ny
+    idx, w = _basis(u[valid], v[valid], size, grid)
+    ref = float(np.median(z))
+    base = a * p + b
+    denom = np.maximum(0.5 * (np.abs(base) + z), 0.1 * ref)
+    rhs = (z - base) / denom
+    # Each row touches only 8 coefficients, independent of grid size. Accumulate
+    # just their outer products rather than forming a dense N x (2*nx*ny) design.
+    columns = np.column_stack((idx, idx + k))
+    X = np.column_stack((w * (a * p)[:, None], w * ref)) / denom[:, None]
+    outer_idx = (columns[:, :, None] * (2 * k) + columns[:, None, :]).ravel()
+    products = (X[:, :, None] * X[:, None, :]).reshape(len(p), 64)
+    support = np.bincount(idx.ravel(), weights=w.ravel(), minlength=k)
+    penalty = smoothness * _grid_laplacian(nx, ny)
+    # A vertex with no data gets 21x the usual global-prior weight.
+    penalty.flat[::k + 1] += prior * (1 + 20 / (1 + support))
+    delta = np.zeros(2 * k)
+    for step in range(6):
+        residual = np.abs((X * delta[columns]).sum(axis=1) - rhs)
+        cutoff = max(0.003, float(np.median(residual)))
+        weights = np.minimum(1, cutoff / np.maximum(residual, 1e-8))
+        if step >= 2:
+            weights[residual > max(0.08, 6 * cutoff)] = 0
+        H = np.bincount(outer_idx, (products * weights[:, None]).ravel(),
+                        minlength=4 * k * k).reshape(2 * k, 2 * k)
+        H[:k, :k] += penalty
+        H[k:, k:] += penalty
+        g = np.bincount(columns.ravel(), (X * (rhs * weights)[:, None]).ravel(), minlength=2 * k)
+        ok, solution = cv2.solve(H, g[:, None], flags=cv2.DECOMP_CHOLESKY)
+        if not ok or not np.isfinite(solution).all():
+            return Alignment(a, b)
+        delta = solution[:, 0]
+
+    ds, dt = delta.reshape(2, ny, nx)
+    # Limit the whole correction together, preserving its pivot and a positive
+    # slope even for an ill-conditioned patch with almost constant depth.
+    bound = np.maximum(1, np.maximum(np.abs(ds) / 0.65, np.abs(dt) / 0.5))
+    field = np.stack((a * (1 + ds / bound), b + ref * dt / bound))
+    return Alignment(a, b, field.astype(np.float32))
+
+
+def _unit_normals(x, y, z):
+    length = cv2.sqrt(x * x + y * y + z * z)
+    bad = (length < 1e-10) | ~np.isfinite(length)
+    length[bad] = 1
+    normal = cv2.merge((x / length, y / length, z / length))
+    normal[bad] = (0, 0, -1)
+    return normal
+
+
 def depth_to_normal(depth: np.ndarray, K: np.ndarray) -> np.ndarray:
-    """Compute camera-frame unit normals pointing toward the camera (nz < 0) from depth."""
-    h, w = depth.shape
-    d_smooth = cv2.bilateralFilter(depth.astype(np.float32), d=5, sigmaColor=0.05 * float(np.median(depth[depth > 0]) if (depth > 0).any() else 1.0), sigmaSpace=2.0)
-    u, v = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    rx = (u - float(K[0, 2])) / float(K[0, 0])
-    ry = (v - float(K[1, 2])) / float(K[1, 1])
-    pts = np.stack([rx * d_smooth, ry * d_smooth, d_smooth], axis=-1)
-    dx = np.zeros_like(pts)
-    dy = np.zeros_like(pts)
-    dx[:, 1:-1] = pts[:, 2:] - pts[:, :-2]
-    dy[1:-1, :] = pts[2:, :] - pts[:-2, :]
-    n = np.cross(dx, dy)
-    nlen = np.linalg.norm(n, axis=-1, keepdims=True)
-    ok = (nlen[..., 0] > 1e-6) & (depth > 0)
-    n_unit = np.zeros_like(n)
-    n_unit[ok] = n[ok] / nlen[ok]
-    # Orient toward camera: dot(n, pt) < 0
-    flip = np.sum(n_unit * pts, axis=-1) > 0
-    n_unit[flip] *= -1.0
-    n_unit[~ok] = np.array([0.0, 0.0, -1.0], dtype=np.float32)
-    return n_unit.astype(np.float32)
+    """Fit a local plane in inverse depth and orient its normal toward the camera.
+
+    A perspective plane has affine inverse depth r. The binomially weighted
+    5x5 slope filters below equal a local linear fit. Bilateral in log depth
+    makes smoothing relative to range. Don't differentiate across silhouettes.
+    """
+    valid = np.isfinite(depth) & (depth > 0)
+    safe = np.where(valid, depth, 1e-6).astype(np.float32)
+    smooth = cv2.bilateralFilter(cv2.log(safe), 5, 0.025, 2.0)
+    r = cv2.exp(-smooth)
+    r[~valid] = 0
+
+    du = cv2.Sobel(r, cv2.CV_32F, 1, 0, ksize=5, scale=1.0 / 128)
+    dv = cv2.Sobel(r, cv2.CV_32F, 0, 1, ksize=5, scale=1.0 / 128)
+    # Both Sobel stencils see the entire window, including diagonal holes.
+    jumps = cv2.morphologyEx(r, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8)) > 0.06 * r
+    du[jumps] = dv[jumps] = 0
+    u = np.arange(depth.shape[1], dtype=np.float32) - float(K[0, 2])
+    v = np.arange(depth.shape[0], dtype=np.float32) - float(K[1, 2])
+    z = u * du + v[:, None] * dv - r
+    return _unit_normals(-float(K[0, 0]) * du, -float(K[1, 1]) * dv, z)
 
 
 def compute_depth_edges(depth: np.ndarray, rel_thresh: float = 0.06) -> np.ndarray:
-    h, w = depth.shape
-    edge = np.zeros((h, w), dtype=np.uint8)
-    valid = depth > 0
-    # Relative forward/backward differences
-    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
-        y0 = slice(max(0, -dy), h - max(0, dy))
-        x0 = slice(max(0, -dx), w - max(0, dx))
-        y1 = slice(max(0, dy), h - max(0, -dy))
-        x1 = slice(max(0, dx), w - max(0, -dx))
-        d0 = depth[y0, x0]
-        d1 = depth[y1, x1]
-        both = valid[y0, x0] & valid[y1, x1]
-        jump = both & (np.abs(d0 - d1) / np.maximum(np.minimum(d0, d1), 1e-4) > rel_thresh)
-        edge[y0, x0] |= jump.astype(np.uint8)
-        edge[y1, x1] |= jump.astype(np.uint8)
-    kernel = np.ones((3, 3), dtype=np.uint8)
-    edge = cv2.dilate(edge, kernel, iterations=1)
-    return (edge * 255).astype(np.uint8)
+    """Mark both sides of 8-connected depth jumps and dilate by one pixel."""
+    d = np.asarray(depth, dtype=np.float32)
+    valid = (d > 0) & np.isfinite(d)
+    # A jump to *any* neighbor is equivalent to a jump to the min or max.
+    lo = cv2.erode(np.where(valid, d, np.finfo(np.float32).max), None)
+    hi = cv2.dilate(np.where(valid, d, 0), None)
+    jump = ((d - lo > rel_thresh * np.maximum(lo, 1e-4)) |
+            (hi - d > rel_thresh * np.maximum(d, 1e-4)))
+    return cv2.dilate((valid & jump).astype(np.uint8) * 255, None)
+
+
+def resize_edges(edge, size):
+    """Use any-positive coverage on shrink, so a thin barrier cannot vanish."""
+    if edge.shape[::-1] == size:
+        return edge
+    if size[0] < edge.shape[1] or size[1] < edge.shape[0]:
+        coverage = cv2.resize(edge.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+        return (coverage > 0).astype(np.uint8) * 255
+    return cv2.resize(edge, size, interpolation=cv2.INTER_NEAREST)
 
 
 def find_image(scene_dir: Path, vid: int) -> Path:
@@ -267,295 +435,579 @@ def find_image(scene_dir: Path, vid: int) -> Path:
     raise FileNotFoundError(f"Missing image for view {vid} in {scene_dir}")
 
 
-def run_da3_chunks(
-    model,
-    img_paths: list[Path],
-    Ks: list[np.ndarray],
-    T_cws: list[np.ndarray],
-    sizes: list[tuple[int, int]],
-    process_res: int,
-    chunk_size: int = 16,
-    stride: int = 12,
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """Run pose-conditioned DA3-BASE in overlapping chunks to stay well within 12 GiB VRAM."""
-    n = len(img_paths)
-    # Build chunk intervals covering all frames
-    chunks = []
-    start = 0
-    while start < n:
-        end = min(n, start + chunk_size)
-        chunks.append((start, end))
-        if end == n:
-            break
-        start += stride
+@dataclass
+class View:
+    vid: int
+    path: Path
+    K: np.ndarray
+    T_cw: np.ndarray
+    dmin: float
+    dmax: float
+    original: tuple[int, int]
+    size: tuple[int, int]
 
-    depth_accum: list[list[np.ndarray]] = [[] for _ in range(n)]
-    conf_accum: list[list[np.ndarray]] = [[] for _ in range(n)]
-    for ci, (s, e) in enumerate(chunks):
-        sub_paths = [str(img_paths[i]) for i in range(s, e)]
-        sub_ext = np.stack([T_cws[i] for i in range(s, e)], axis=0).astype(np.float32)
-        sub_K = np.stack([Ks[i] for i in range(s, e)], axis=0).astype(np.float32)
-        print(f"  [DA3] chunk {ci + 1}/{len(chunks)} views [{s}:{e}] ...", flush=True)
+    @property
+    def output_K(self):
+        return scaled_intrinsics(self.K, self.original, self.size)
+
+
+def read_view(scene, vid, max_edge):
+    from PIL import Image
+
+    path = find_image(scene, vid)
+    # Header only. Inference will decode the images.
+    with Image.open(path) as image:
+        size = image.size
+        if image.getexif().get(274) in (5, 6, 7, 8):
+            size = size[::-1]
+    camera = read_cam(scene / "cams" / f"{vid:08d}_cam.txt")
+    return View(vid, path, *camera, size, target_size(size, max_edge))
+
+
+def _write_png(path, pixels):
+    if not cv2.imwrite(str(path), pixels, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+        raise OSError(f"Failed to write {path}")
+
+
+def export_resized_scene(scene, dest, views, pool):
+    """Lossless input for older LoadScene versions validating native dimensions."""
+    dest.mkdir(parents=True, exist_ok=False)
+    (dest / "images").mkdir()
+    (dest / "cams").mkdir()
+    (dest / "pair.txt").write_bytes((scene / "pair.txt").read_bytes())
+
+    def export(view):
+        name = f"{view.vid:08d}"
+        pixels = cv2.imread(str(view.path), cv2.IMREAD_COLOR)
+        if pixels is None:
+            raise ValueError(f"Cannot decode {view.path}")
+        if view.size != view.original:
+            pixels = cv2.resize(pixels, view.size)
+        _write_png(dest / "images" / f"{name}.png", pixels)
+        cam = f"{name}_cam.txt"
+        tokens = (scene / "cams" / cam).read_text().split()
+        lines = ["extrinsic", *(" ".join(tokens[i:i+4]) for i in range(1, 17, 4)),
+                 "intrinsic", *(" ".join(map(str, row)) for row in view.output_K),
+                 " ".join(tokens[27:])]
+        (dest / "cams" / cam).write_text("\n".join(lines) + "\n")
+
+    list(pool.map(export, views))
+
+
+def align_depth(raw, view, obs, args):
+    """Evaluate validation fits independently, then refit the production field."""
+    metrics = {"med_rel_err": None, "train_med_rel_err": None, "heldout_med_rel_err": None,
+               "n_sparse": 0, "n_train": 0, "n_heldout": 0}
+    alignment = Alignment(1.0, 0.0)
+    if obs is None:
+        obs = load_anchor_fallback(args.master_run, view.vid, *view.original)
+    if obs is not None:
+        u, v, z = obs
+        w, h = view.size
+        # Match the original nearest-pixel sparse metric, after scaling centers.
+        x = (u + 0.5) * w / view.original[0] - 0.5
+        y = (v + 0.5) * h / view.original[1] - 0.5
+        finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
+        i = np.where(finite, x, 0).round().clip(0, w - 1).astype(np.int32)
+        j = np.where(finite, y, 0).round().clip(0, h - 1).astype(np.int32)
+        p = raw[j, i]
+        valid = finite & (z > 1e-4) & (p > 1e-4) & np.isfinite(p)
+        metrics["n_sparse"] = int(valid.sum())
+
+        def fit(mask):
+            if args.align == "local_affine":
+                return fit_local_affine(p[mask], z[mask], i[mask], j[mask], view.size,
+                                        args.local_grid, args.local_smoothness, args.local_prior)
+            solver = robust_affine_align if args.align == "affine" else robust_scale_align
+            a, b, _ = solver(p[mask], z[mask])
+            return Alignment(a, b)
+
+        def error(model, mask):
+            estimate = model.predict(p[mask], i[mask], j[mask], view.size)
+            return round(float(np.median(np.abs(estimate - z[mask]) / z[mask])), 7)
+
+        if args.holdout_fraction:
+            # Split before validity filtering for the same test IDs in every mode.
+            rng = np.random.default_rng(args.holdout_seed + view.vid)
+            split = np.zeros(len(z), dtype=bool)
+            split[rng.permutation(len(z))[:round(args.holdout_fraction * len(z))]] = True
+            train, test = valid & ~split, valid & split
+            if train.sum() >= 10 and test.any():
+                check = fit(train)
+                metrics.update(n_train=int(train.sum()), n_heldout=int(test.sum()),
+                               train_med_rel_err=error(check, train),
+                               heldout_med_rel_err=error(check, test))
+        if valid.sum() >= 10:
+            alignment = fit(valid)
+            metrics["med_rel_err"] = error(alignment, valid)
+
+    metrics.update(scale=round(alignment.scale, 6), shift=round(alignment.shift, 6))
+    if alignment.field is not None:
+        scales, shifts = alignment.field
+        metrics.update(scale_range=[float(scales.min()), float(scales.max())],
+                       shift_range=[float(shifts.min()), float(shifts.max())])
+    depth = alignment.apply(raw)
+    valid = (np.isfinite(depth) & (depth >= view.dmin) & (depth <= view.dmax) & (raw > 0))
+    depth[~valid] = 0
+    med = metrics["med_rel_err"]
+    quality = 1.0 if med is None else float(np.clip(1 - (med - 0.05) / 0.25, 0.15, 1))
+    metrics.update(view_id=view.vid, size=view.size, align_q=round(quality, 4),
+                   valid_ratio=round(float(valid.mean()), 4))
+    return depth, valid, quality, metrics
+
+
+def da3_class(args):
+    import types
+    for _mod in ("moviepy", "moviepy.editor", "evo", "evo.core", "pycolmap"):
+        if _mod not in sys.modules:
+            sys.modules[_mod] = types.ModuleType(_mod)
+    if "depth_anything_3.utils.pose_align" not in sys.modules:
+        _pa = types.ModuleType("depth_anything_3.utils.pose_align")
+        _pa.align_poses_umeyama = None
+        sys.modules["depth_anything_3.utils.pose_align"] = _pa
+    if "depth_anything_3.utils.export" not in sys.modules:
+        _exp = types.ModuleType("depth_anything_3.utils.export")
+        _exp.export = lambda *a, **kw: None
+        sys.modules["depth_anything_3.utils.export"] = _exp
+    if args.da3_repo is not None:
+        sys.path.insert(0, str(args.da3_repo / "src"))
+    from depth_anything_3.api import DepthAnything3
+
+    return DepthAnything3
+
+
+def moge_class(args):
+    if args.moge_repo is not None:
+        sys.path.insert(0, str(args.moge_repo))
+        utils3d_dir = args.moge_repo.parent / "utils3d-moge"
+        if utils3d_dir.is_dir():
+            sys.path.insert(0, str(utils3d_dir))
+    from moge.model.v1 import MoGeModel
+
+    return MoGeModel
+
+
+def run_da3_chunks(model, views, args):
+    """Release a view as soon as its last overlapping prediction arrives."""
+    import torch
+
+    n = len(views)
+    pending = {}
+    for start in range(0, n, args.stride):
+        end = min(n, start + args.chunk_size)
+        chunk = views[start:end]
+        print(f"  [DA3] views [{start}:{end}] / {n}", flush=True)
         with torch.no_grad():
             pred = model.inference(
-                image=sub_paths,
-                extrinsics=sub_ext,
-                intrinsics=sub_K,
-                align_to_input_ext_scale=False,
-                process_res=process_res,
-                use_ray_pose=False,
+                image=[str(v.path) for v in chunk],
+                extrinsics=np.stack([v.T_cw for v in chunk]).astype(np.float32),
+                intrinsics=np.stack([v.K for v in chunk]).astype(np.float32),
+                align_to_input_ext_scale=False, process_res=args.process_res, use_ray_pose=False,
             )
-        depths = pred.depth  # (M, Hp, Wp)
-        confs = pred.conf if pred.conf is not None else np.ones_like(depths)
-        for local_i, global_i in enumerate(range(s, e)):
-            w, h = sizes[global_i]
-            d = cv2.resize(np.asarray(depths[local_i], dtype=np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
-            c = cv2.resize(np.asarray(confs[local_i], dtype=np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
-            depth_accum[global_i].append(d)
-            conf_accum[global_i].append(c)
-        torch.cuda.empty_cache()
-
-    # Keep first chunk prediction per frame (or align later chunks in align stage)
-    # Wait: normalize overlapping chunks using relative scale on shared frames!
-    # Actually we align EACH view to its sparse metric points, so median across overlapping predictions
-    # works cleanly once each chunk is pre-scaled! Here each chunk is already pose-conditioned in metric coords.
-    depths_out = [np.median(np.stack(ds, axis=0), axis=0).astype(np.float32) for ds in depth_accum]
-    confs_raw = [np.median(np.stack(cs, axis=0), axis=0).astype(np.float32) for cs in conf_accum]
-    # Normalize DA3 confidence robustly to [0, 1]
-    all_c = np.concatenate([c.ravel()[::16] for c in confs_raw])
-    c_lo, c_hi = float(np.percentile(all_c, 5)), float(np.percentile(all_c, 95))
-    denom = max(1e-4, c_hi - c_lo)
-    confs_out = [np.clip((c - c_lo) / denom, 0.0, 1.0).astype(np.float32) for c in confs_raw]
-    return depths_out, confs_out
+        conf = pred.conf if pred.conf is not None else np.ones_like(pred.depth)
+        for i, pair in enumerate(zip(pred.depth, conf), start):
+            pending.setdefault(i, []).append(pair)
+        for i in range(start, n if end == n else start + args.stride):
+            yield views[i], pending.pop(i)
+        if end == n:
+            break
 
 
-def run_moge(
-    model,
-    img_paths: list[Path],
-    Ks: list[np.ndarray],
-    sizes: list[tuple[int, int]],
-    device: torch.device,
-) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
-    depths_out, normals_out, edges_out = [], [], []
-    for i, path in enumerate(img_paths):
-        w, h = sizes[i]
-        bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        inp = torch.tensor(rgb / 255.0, dtype=torch.float32, device=device).permute(2, 0, 1)
-        fx = float(Ks[i][0, 0])
-        fov_x = float(np.degrees(2.0 * np.arctan(0.5 * w / fx)))
-        with torch.no_grad():
-            out = model.infer(inp, fov_x=fov_x, resolution_level=6, use_fp16=False)
-        d = out["depth"].detach().float().cpu().numpy()
-        d = np.where(np.isfinite(d) & (d > 0), d, 0.0).astype(np.float32)
-        if "mask" in out and out["mask"] is not None:
-            m = out["mask"].detach().cpu().numpy().astype(bool)
-            d[~m] = 0.0
-        if d.shape != (h, w):
-            d = cv2.resize(d, (w, h), interpolation=cv2.INTER_NEAREST)
-        if "normal" in out and out["normal"] is not None:
-            nrm = out["normal"].detach().float().cpu().numpy()
-            if nrm.shape[:2] != (h, w):
-                nrm = cv2.resize(nrm, (w, h), interpolation=cv2.INTER_LINEAR)
-            nlen = np.linalg.norm(nrm, axis=-1, keepdims=True)
-            ok = nlen[..., 0] > 1e-4
-            n_unit = np.zeros_like(nrm, dtype=np.float32)
-            n_unit[ok] = nrm[ok] / nlen[ok]
-            n_unit[~ok] = np.array([0.0, 0.0, -1.0], dtype=np.float32)
-            if np.median(n_unit[..., 2][ok]) > 0:
-                n_unit *= -1.0
+def _moge_batches(views, batch_size, max_edge):
+    batch = []
+    for view in views:
+        size = target_size(view.original, max_edge)
+        if batch and (len(batch) == batch_size or size != batch[0][1]):
+            yield batch
+            batch = []
+        batch.append((view, size))
+    if batch:
+        yield batch
+
+
+def _moge_rgb(view, size):
+    bgr = cv2.imread(str(view.path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ValueError(f"Cannot decode {view.path}")
+    if size != view.original:
+        bgr = cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def run_moge(model, views, args, device, pool):
+    """Prefetch one batch. MoGe ViT-L v1 returns depth and mask, not normals."""
+    import torch
+
+    fast = args.mode == "da3_moge_fast"
+    batches = iter(_moge_batches(views, args.moge_batch_size if fast else 1,
+                                 args.moge_max_edge if fast else 0))
+
+    def prepare():
+        return [(v, pool.submit(_moge_rgb, v, size)) for v, size in next(batches, [])]
+
+    batch = prepare()
+    count = 0
+    while batch:
+        images = np.stack([future.result() for _, future in batch])
+        upcoming = prepare()
+        fovs = [np.degrees(2 * np.arctan(0.5 * v.original[0] / v.K[0, 0])) for v, _ in batch]
+        inp = torch.from_numpy(images).to(device=device, dtype=torch.float32).permute(0, 3, 1, 2)
+        with torch.inference_mode():
+            out = model.infer(inp.div_(255), fov_x=torch.tensor(fovs, device=device, dtype=torch.float32),
+                              resolution_level=6, num_tokens=args.moge_tokens if fast else None,
+                              force_projection=False, use_fp16=False)
+            depth = out["depth"]
+            valid = torch.isfinite(depth) & (depth > 0)
+            if out.get("mask") is not None:
+                valid &= out["mask"]
+            depths = depth.masked_fill(~valid, 0).float().cpu().numpy()
+        for (view, _), d in zip(batch, depths):
+            yield view, d
+        count += len(batch)
+        if count % 24 == 0 or count == len(views):
+            print(f"  [MoGe] {count}/{len(views)}", flush=True)
+        batch = upcoming
+
+
+def _bounded_map(pool, limit, fn, inputs):
+    """Bound queued work, propagate worker failures and preserve pair.txt order."""
+    pending = deque()
+    for item in inputs:
+        if len(pending) == limit:
+            yield pending.popleft().result()
+        pending.append(pool.submit(fn, *item))
+    while pending:
+        yield pending.popleft().result()
+
+
+def _timed(inputs, times, key):
+    # Measure the producer, excluding waits on the bounded CPU queue.
+    start = time.perf_counter()
+    for item in inputs:
+        times[key] += time.perf_counter() - start
+        yield item
+        start = time.perf_counter()
+    times[key] += time.perf_counter() - start
+
+
+def _merge(maps, size):
+    # Typical overlap is one or two chunks. Avoid stacking full-resolution
+    # views just to take a median of one value or the mean of two.
+    resized = []
+    for data in maps:
+        data = np.asarray(data, np.float32)
+        resized.append(cv2.resize(data, size) if data.shape[::-1] != size else data)
+    if len(resized) == 1:
+        return resized[0]
+    if len(resized) == 2:
+        return cv2.addWeighted(resized[0], 0.5, resized[1], 0.5, 0)
+    return np.median(np.stack(resized), axis=0)
+
+
+@dataclass
+class Deferred:
+    """Only network-size confidence, a packed mask and optional edges survive DA3."""
+    stats: dict
+    confidence: tuple
+    samples: np.ndarray
+    valid: np.ndarray
+    quality: float
+    edges: np.ndarray | None
+
+
+def _save_geometry(directory, vid, normal, edge):
+    write_dmb(directory / f"{vid:08d}_normal.dmb", normal)
+    _write_png(directory / f"{vid:08d}_edge.png", edge)
+
+
+def _save_conf(directory, vid, conf, valid, stats):
+    write_dmb(directory / f"{vid:08d}_conf.dmb", conf)
+    stats["conf_mean"] = round(float(conf.sum(dtype=np.float64) / max(1, valid.sum())), 4)
+
+
+def _model_normals(depth, view):
+    # Fit normals at the network's own pixel pitch. Differentiating an
+    # upsampled depth, or the bilinear calibration field, can introduce
+    # artificial stair steps or cell seams into otherwise smooth surfaces.
+    K = scaled_intrinsics(view.K, view.original, depth.shape[::-1])
+    normals = depth_to_normal(depth, K)
+    if depth.shape[::-1] != view.size:
+        normals = _unit_normals(*cv2.split(cv2.resize(normals, view.size)))
+    return normals
+
+
+def _post_da3(view, pairs, args, sparse, combined):
+    depths, confs = zip(*pairs)
+    raw = _merge(depths, view.size)
+    d, valid, quality, stats = align_depth(raw, view, sparse.get(view.vid), args)
+    edge = compute_depth_edges(d)
+    # Interpolation can spread a real jump over multiple output pixels,
+    # dropping every individual gradient below the relative threshold.
+    model_depth = None
+    if args.mode in ("da3_analytic", "da3_moge_fast"):
+        native = depths[0].shape[::-1]
+        model_depth = raw if native == view.size else _merge(depths, native)
+        if native != view.size:
+            edge = cv2.max(edge, resize_edges(compute_depth_edges(model_depth), view.size))
+    stats["edge_ratio"] = round(float(np.count_nonzero(edge) / edge.size), 4)
+    write_dmb(args.out / f"{view.vid:08d}_depth.dmb", d)
+    if not combined or args.also_save_da3_dir:
+        if model_depth is None:
+            normal = depth_to_normal(d, view.output_K)
         else:
-            n_unit = depth_to_normal(d, Ks[i])
-        depths_out.append(d)
-        normals_out.append(n_unit.astype(np.float32))
-        edges_out.append(compute_depth_edges(d, rel_thresh=0.06))
-        if (i + 1) % 24 == 0 or i + 1 == len(img_paths):
-            print(f"  [MoGe] {i + 1}/{len(img_paths)}", flush=True)
-    return depths_out, normals_out, edges_out
+            normal = _model_normals(model_depth, view)
+            normal[~valid] = (0, 0, -1)
+        if not combined:
+            _save_geometry(args.out, view.vid, normal, edge)
+        if args.also_save_da3_dir:
+            write_dmb(args.also_save_da3_dir / f"{view.vid:08d}_depth.dmb", d)
+            _save_geometry(args.also_save_da3_dir, view.vid, normal, edge)
+    # Preserve the original scene-wide confidence percentiles exactly. Do not
+    # retain full-size depth, normals or raw upsampled confidence for all views.
+    samples = _merge(confs, view.size).ravel()[::16].copy()
+    return Deferred(stats, confs, samples, np.packbits(valid), quality, edge if combined else None)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
+def _finish_conf(view, saved, limits, args):
+    lo, hi = limits
+    conf = _merge(saved.confidence, view.size) - float(lo)
+    conf /= max(1e-4, hi - lo)
+    np.clip(conf, 0, 1, out=conf)
+    conf *= saved.quality
+    valid = np.unpackbits(saved.valid, count=conf.size).reshape(conf.shape).view(bool)
+    conf[~valid] = 0
+    _save_conf(args.out, view.vid, conf, valid, saved.stats)
+    if args.also_save_da3_dir:
+        write_dmb(args.also_save_da3_dir / f"{view.vid:08d}_conf.dmb", conf)
+    return saved.stats
+
+
+def _post_moge(view, d, args, sparse, saved, limits):
+    normal = _model_normals(d, view)
+    edge = resize_edges(compute_depth_edges(d), view.size)
+    if saved is not None:
+        stats = _finish_conf(view, saved, limits, args)
+        if args.also_save_da3_dir:
+            stats["da3_edge_ratio"] = stats["edge_ratio"]
+        edge = cv2.max(edge, saved.edges)
+    else:
+        raw = cv2.resize(d, view.size, interpolation=cv2.INTER_NEAREST)
+        aligned, valid, q, stats = align_depth(raw, view, sparse.get(view.vid), args)
+        write_dmb(args.out / f"{view.vid:08d}_depth.dmb", aligned)
+        _save_conf(args.out, view.vid, valid.astype(np.float32) * q, valid, stats)
+        edge = cv2.max(edge, compute_depth_edges(aligned))
+    _save_geometry(args.out, view.vid, normal, edge)
+    stats["edge_ratio"] = round(float(np.count_nonzero(edge) / edge.size), 4)
+    return stats
+
+
+def generate(views, sparse_future, args, pool, device):
+    import torch
+
+    with_moge = args.mode in ("moge", "da3_moge", "da3_moge_fast")
+    limit = 2 * args.workers
+    deferred = {}
+    limits = None
+
+    before_import = time.perf_counter()
+    DepthAnything3 = da3_class(args) if args.mode != "moge" else None
+    MoGeModel = moge_class(args) if with_moge else None
+    times = {"da3_sec": 0.0, "moge_sec": 0.0, "model_import_sec": time.perf_counter() - before_import}
+
+    def load_moge_cpu():
+        start = time.perf_counter()
+        print(f"[MoGe] loading {args.moge_model} on CPU", flush=True)
+        cpu_model = MoGeModel.from_pretrained(args.moge_model)
+        return cpu_model, time.perf_counter() - start
+
+    # Read and construct the large ViT-L checkpoint on the host during DA3.
+    # Only the producer thread touches CUDA, and only one model occupies VRAM.
+    preloaded = pool.submit(load_moge_cpu) if args.mode == "da3_moge_fast" else None
+    if DepthAnything3 is not None:
+        start = time.perf_counter()
+        print(f"[DA3] loading {args.da3_model} on {device}", flush=True)
+        model = DepthAnything3.from_pretrained(args.da3_model).to(device=device).eval()
+        # Sparse alignment replaces DA3's optional pose alignment. Bypass autocast
+        # on Pascal SM61, whose FP16 ALUs are much slower than FP32.
+        model._align_to_input_extrinsics_intrinsics = lambda ex, K, pred, *a, **kw: pred
+        if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] < 7:
+            model._run_model_forward = model.model.__call__
+        times["da3_load_sec"] = times["da3_sec"] = time.perf_counter() - start
+        chunks = _timed(run_da3_chunks(model, views, args), times, "da3_sec")
+
+        def post_da3(view, pairs):
+            return _post_da3(view, pairs, args, sparse_future.result(), with_moge)
+
+        # DA3 delivers a burst, unlike the smaller MoGe batches. Leave room
+        # for one complete chunk of network-sized predictions so that the
+        # next forward pass need not wait on the first few disk writes.
+        for item in _bounded_map(pool, max(args.chunk_size, limit), post_da3, chunks):
+            deferred[item.stats["view_id"]] = item
+        del model
+        torch.cuda.empty_cache()
+        samples = np.concatenate([item.samples for item in deferred.values()])
+        limits = np.percentile(samples, [5, 95], overwrite_input=True)
+        del samples
+        print(f"[DA3] done in {times['da3_sec']:.2f}s", flush=True)
+
+    if with_moge:
+        start = time.perf_counter()
+        model, times["moge_cpu_load_sec"] = preloaded.result() if preloaded else load_moge_cpu()
+        model = model.to(device=device).eval()
+        times["moge_load_sec"] = times["moge_sec"] = time.perf_counter() - start
+        batches = _timed(run_moge(model, views, args, device, pool), times, "moge_sec")
+
+        def post_moge(view, depth):
+            return _post_moge(view, depth, args, sparse_future.result(), deferred.get(view.vid), limits)
+
+        stats = list(_bounded_map(pool, limit, post_moge, batches))
+        print(f"[MoGe] done in {times['moge_sec']:.2f}s", flush=True)
+    else:
+        inputs = ((v, deferred[v.vid], limits, args) for v in views)
+        stats = list(_bounded_map(pool, limit, _finish_conf, inputs))
+    return stats, times
+
+
+def parse_grid(value):
+    try:
+        nx, ny = map(int, value.lower().split("x"))
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected COLSxROWS, e.g. 4x3") from None
+    # Each worker solves a dense system of order 2*nx*ny.
+    if min(nx, ny) < 2 or nx * ny > 512:
+        raise argparse.ArgumentTypeError("need at least 2 nodes per axis, at most 512 total")
+    return nx, ny
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scene", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--mode", choices=["da3", "moge", "da3_moge"], required=True)
-    ap.add_argument("--da3-repo", type=Path, default=None)
-    ap.add_argument("--moge-repo", type=Path, default=None)
+    fast_modes = ("da3_analytic", "da3_moge_fast")
+    ap.add_argument("--mode", choices=("da3", "moge", "da3_moge", *fast_modes), required=True)
+    ap.add_argument("--da3-repo", type=Path)
+    ap.add_argument("--moge-repo", type=Path)
     ap.add_argument("--da3-model", default="depth-anything/DA3-BASE")
     ap.add_argument("--moge-model", default="Ruicheng/moge-vitl")
-    ap.add_argument("--also-save-da3-dir", type=Path, default=None)
-    ap.add_argument("--colmap-dir", type=Path, default=None)
-    ap.add_argument("--master-run", type=Path, default=None)
+    ap.add_argument("--also-save-da3-dir", type=Path)
+    ap.add_argument("--colmap-dir", type=Path)
+    ap.add_argument("--master-run", type=Path)
     ap.add_argument("--process-res", type=int, default=504)
     ap.add_argument("--chunk-size", type=int, default=16)
     ap.add_argument("--stride", type=int, default=12)
-    ap.add_argument("--align", choices=["scale", "affine"], default="affine")
-    args = ap.parse_args()
+    ap.add_argument("--align", choices=["scale", "affine", "local_affine"],
+                    help="default local_affine for the two fast modes, otherwise affine")
+    ap.add_argument("--local-grid", type=parse_grid, default=(4, 3), help="COLSxROWS, default 4x3")
+    ap.add_argument("--local-smoothness", type=float, default=0.04)
+    ap.add_argument("--local-prior", type=float, default=0.004)
+    ap.add_argument("--max-edge", type=int, default=0, help="output long edge, 0 keeps input size")
+    ap.add_argument("--resized-scene", type=Path, help="also export matching images and cams to a new directory")
+    ap.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
+    ap.add_argument("--holdout-fraction", type=float, default=0,
+                    help="fraction excluded in a separate validation fit, e.g. 0.2")
+    ap.add_argument("--holdout-seed", type=int, default=42)
+    ap.add_argument("--moge-batch-size", type=int, default=4, help="da3_moge_fast batch size (4)")
+    ap.add_argument("--moge-max-edge", type=int, default=504, help="da3_moge_fast input cap (504)")
+    ap.add_argument("--moge-tokens", type=int, default=512, help="da3_moge_fast ViT token budget (512)")
+    args = ap.parse_args(argv)
+    if args.align is None:
+        args.align = "local_affine" if args.mode in fast_modes else "affine"
+    if not 1 <= args.stride <= args.chunk_size or args.process_res < 1:
+        ap.error("need 1 <= stride <= chunk-size and positive process-res")
+    if not 0 <= args.max_edge <= 65535 or args.max_edge == 1:
+        ap.error("max-edge must be 0 or 2..65535")
+    if min(args.workers, args.moge_batch_size, args.moge_tokens, args.moge_max_edge) < 1:
+        ap.error("workers, moge-batch-size, moge-tokens and moge-max-edge must be positive")
+    if not 0 <= args.holdout_fraction < 1 or args.holdout_seed < 0:
+        ap.error("need 0 <= holdout-fraction < 1 and a nonnegative holdout-seed")
+    if not (0 <= args.local_smoothness < np.inf and 0 < args.local_prior < np.inf):
+        ap.error("local-smoothness must be nonnegative and local-prior must be positive")
+    if args.also_save_da3_dir and args.also_save_da3_dir.resolve() == args.out.resolve():
+        ap.error("also-save-da3-dir must differ from out")
+    if args.resized_scene:
+        dest = args.resized_scene.resolve()
+        outputs = (args.out, args.also_save_da3_dir)
+        if dest.exists() or any(p and p.resolve().is_relative_to(dest) for p in outputs):
+            ap.error("resized-scene must be a new directory separate from the prior outputs")
+    return args
 
-    t0 = time.time()
-    view_ids = read_pair_ids(args.scene / "pair.txt")
-    img_paths, Ks, T_cws, dmins, dmaxs, sizes = [], [], [], [], [], []
-    for vid in view_ids:
-        ip = find_image(args.scene, vid)
-        im = cv2.imread(str(ip), cv2.IMREAD_COLOR)
-        h, w = im.shape[:2]
-        K, T_cw, dmin, dmax = read_cam(args.scene / "cams" / f"{vid:08d}_cam.txt")
-        img_paths.append(ip)
-        Ks.append(K)
-        T_cws.append(T_cw)
-        dmins.append(dmin)
-        dmaxs.append(dmax)
-        sizes.append((w, h))
 
-    sparse = load_sparse_csv(args.scene)
-    if not sparse:
-        sparse = load_colmap_sparse(args.scene, args.colmap_dir, view_ids)
-    print(f"[INFO] scene={args.scene.name} views={len(view_ids)} sparse_views={len(sparse)}", flush=True)
+def make_report(args, stats, times):
+    def percentile(key, q=50):
+        vals = [s[key] for s in stats if s[key] is not None]
+        return round(float(np.percentile(vals, q)), 7) if vals else None
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    da3_depths, da3_confs = None, None
-    moge_depths, moge_normals, moge_edges = None, None, None
-    da3_sec = 0.0
-    moge_sec = 0.0
-
-    if args.mode in ("da3", "da3_moge"):
-        import types
-        for _mod in ("moviepy", "moviepy.editor", "evo", "evo.core", "pycolmap"):
-            if _mod not in sys.modules:
-                sys.modules[_mod] = types.ModuleType(_mod)
-        if "depth_anything_3.utils.pose_align" not in sys.modules:
-            _pa = types.ModuleType("depth_anything_3.utils.pose_align")
-            _pa.align_poses_umeyama = None
-            sys.modules["depth_anything_3.utils.pose_align"] = _pa
-        if "depth_anything_3.utils.export" not in sys.modules:
-            _exp = types.ModuleType("depth_anything_3.utils.export")
-            _exp.export = lambda *a, **kw: None
-            sys.modules["depth_anything_3.utils.export"] = _exp
-        if args.da3_repo is not None:
-            sys.path.insert(0, str(args.da3_repo / "src"))
-        from depth_anything_3.api import DepthAnything3
-
-        ts = time.time()
-        print(f"[DA3] loading {args.da3_model} on {device} ...", flush=True)
-        da3_model = DepthAnything3.from_pretrained(args.da3_model).to(device=device).eval()
-        # We run our own sparse-point robust alignment, so skip unused evo Umeyama post-step.
-        da3_model._align_to_input_extrinsics_intrinsics = (
-            lambda extrinsics, intrinsics, prediction, *a, **kw: prediction
-        )
-        # Avoid slow/emulated fp16 autocast on Pascal SM61 GPUs.
-        if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] < 7:
-            def _fp32_run_forward(image, ex_t_norm, in_t, export_feat_layers, infer_gs, use_ray_pose, ref_view_strategy):
-                with torch.no_grad():
-                    return da3_model.model(
-                        image, ex_t_norm, in_t, export_feat_layers, infer_gs, use_ray_pose, ref_view_strategy
-                    )
-            da3_model._run_model_forward = _fp32_run_forward
-        da3_depths, da3_confs = run_da3_chunks(
-            da3_model, img_paths, Ks, T_cws, sizes, args.process_res, args.chunk_size, args.stride
-        )
-        del da3_model
-        torch.cuda.empty_cache()
-        da3_sec = time.time() - ts
-        print(f"[DA3] done in {da3_sec:.1f}s", flush=True)
-
-    if args.mode in ("moge", "da3_moge"):
-        if args.moge_repo is not None:
-            sys.path.insert(0, str(args.moge_repo))
-            utils3d_dir = args.moge_repo.parent / "utils3d-moge"
-            if utils3d_dir.is_dir():
-                sys.path.insert(0, str(utils3d_dir))
-        from moge.model.v1 import MoGeModel
-
-        ts = time.time()
-        print(f"[MoGe] loading {args.moge_model} on {device} ...", flush=True)
-        moge_model = MoGeModel.from_pretrained(args.moge_model).to(device=device).eval()
-        moge_depths, moge_normals, moge_edges = run_moge(moge_model, img_paths, Ks, sizes, device)
-        del moge_model
-        torch.cuda.empty_cache()
-        moge_sec = time.time() - ts
-        print(f"[MoGe] done in {moge_sec:.1f}s", flush=True)
-
-    args.out.mkdir(parents=True, exist_ok=True)
-    stats = []
-    for i, vid in enumerate(view_ids):
-        w, h = sizes[i]
-        raw_d = da3_depths[i] if da3_depths is not None else moge_depths[i]
-        # Gather sparse observations for robust alignment
-        obs = sparse.get(vid)
-        if obs is None:
-            obs = load_anchor_fallback(args.master_run, vid, w, h)
-        scale, shift, med_rel = 1.0, 0.0, float("nan")
-        if obs is not None:
-            us, vs, zs = obs
-            ui = np.clip(np.round(us).astype(np.int32), 0, w - 1)
-            vi = np.clip(np.round(vs).astype(np.int32), 0, h - 1)
-            pred_vals = raw_d[vi, ui]
-            if args.align == "affine":
-                scale, shift, med_rel = robust_affine_align(pred_vals, zs)
-            else:
-                scale, shift, med_rel = robust_scale_align(pred_vals, zs)
-        aligned_d = raw_d * scale + shift
-        valid = np.isfinite(aligned_d) & (aligned_d >= dmins[i]) & (aligned_d <= dmaxs[i]) & (raw_d > 0)
-        aligned_d = np.where(valid, aligned_d, 0.0).astype(np.float32)
-
-        # Confidence combines model conf (if DA3) and alignment quality
-        align_q = 1.0 if not np.isfinite(med_rel) else float(np.clip(1.0 - (med_rel - 0.05) / 0.25, 0.15, 1.0))
-        if da3_confs is not None:
-            conf = np.where(valid, np.clip(da3_confs[i] * align_q, 0.0, 1.0), 0.0).astype(np.float32)
-        else:
-            conf = np.where(valid, align_q, 0.0).astype(np.float32)
-
-        if moge_normals is not None:
-            normal = moge_normals[i]
-        else:
-            normal = depth_to_normal(aligned_d, Ks[i])
-
-        edge_da3 = compute_depth_edges(aligned_d, rel_thresh=0.06)
-        edge = np.maximum(edge_da3, moge_edges[i]) if moge_edges is not None else edge_da3
-
-        write_dmb(args.out / f"{vid:08d}_depth.dmb", aligned_d)
-        write_dmb(args.out / f"{vid:08d}_normal.dmb", normal)
-        write_dmb(args.out / f"{vid:08d}_conf.dmb", conf)
-        cv2.imwrite(str(args.out / f"{vid:08d}_edge.png"), edge)
-        if args.also_save_da3_dir is not None and da3_depths is not None:
-            args.also_save_da3_dir.mkdir(parents=True, exist_ok=True)
-            write_dmb(args.also_save_da3_dir / f"{vid:08d}_depth.dmb", aligned_d)
-            write_dmb(args.also_save_da3_dir / f"{vid:08d}_normal.dmb", depth_to_normal(aligned_d, Ks[i]))
-            write_dmb(args.also_save_da3_dir / f"{vid:08d}_conf.dmb", conf)
-            cv2.imwrite(str(args.also_save_da3_dir / f"{vid:08d}_edge.png"), edge_da3)
-        stats.append({
-            "view_id": vid,
-            "scale": round(scale, 6),
-            "shift": round(shift, 6),
-            "med_rel_err": round(med_rel, 5) if np.isfinite(med_rel) else None,
-            "valid_ratio": round(float(valid.mean()), 4),
-            "edge_ratio": round(float((edge > 0).mean()), 4),
-            "conf_mean": round(float(conf[valid].mean()) if valid.any() else 0.0, 4),
-            "align_q": round(align_q, 4),
-        })
-
-    med_errs = [s["med_rel_err"] for s in stats if s["med_rel_err"] is not None]
     report = {
-        "scene": str(args.scene),
-        "mode": args.mode,
-        "da3_model": args.da3_model if args.mode in ("da3", "da3_moge") else None,
-        "moge_model": args.moge_model if args.mode in ("moge", "da3_moge") else None,
-        "align": args.align,
-        "views": len(view_ids),
-        "da3_sec": round(da3_sec, 2),
-        "moge_sec": round(moge_sec, 2),
-        "total_sec": round(time.time() - t0, 2),
-        "median_sparse_rel_err": round(float(np.median(med_errs)), 5) if med_errs else None,
-        "p90_sparse_rel_err": round(float(np.percentile(med_errs, 90)), 5) if med_errs else None,
+        "scene": str(args.scene), "mode": args.mode,
+        "da3_model": args.da3_model if args.mode != "moge" else None,
+        "moge_model": args.moge_model if args.mode not in ("da3", "da3_analytic") else None,
+        "align": args.align, "views": len(stats),
+        "max_edge": args.max_edge, "workers": args.workers,
+        "process_res": args.process_res, "chunk_size": args.chunk_size, "stride": args.stride,
+        "holdout_fraction": args.holdout_fraction, "holdout_seed": args.holdout_seed,
+        "n_sparse": sum(s["n_sparse"] for s in stats),
+        "n_train": sum(s["n_train"] for s in stats),
+        "n_heldout": sum(s["n_heldout"] for s in stats),
+        "median_sparse_rel_err": percentile("med_rel_err"),
+        "p90_sparse_rel_err": percentile("med_rel_err", 90),
+        "median_train_sparse_rel_err": percentile("train_med_rel_err"),
+        "median_heldout_sparse_rel_err": percentile("heldout_med_rel_err"),
+        "p90_heldout_sparse_rel_err": percentile("heldout_med_rel_err", 90),
         "mean_valid_ratio": round(float(np.mean([s["valid_ratio"] for s in stats])), 4),
         "mean_edge_ratio": round(float(np.mean([s["edge_ratio"] for s in stats])), 4),
+        **{k: round(v, 3) for k, v in times.items()},
         "per_view": stats,
     }
-    (args.out / "prior_report.json").write_text(json.dumps(report, indent=2))
-    if args.also_save_da3_dir is not None and da3_depths is not None:
-        r2 = dict(report, mode="da3", moge_model=None)
-        (args.also_save_da3_dir / "prior_report.json").write_text(json.dumps(r2, indent=2))
-    print(f"[DONE] mode={args.mode} med_sparse_rel={report['median_sparse_rel_err']} total={report['total_sec']}s", flush=True)
+    if args.align == "local_affine":
+        report.update(local_grid=args.local_grid, local_smoothness=args.local_smoothness,
+                      local_prior=args.local_prior)
+    if args.mode == "da3_moge_fast":
+        report.update(moge_batch_size=args.moge_batch_size, moge_max_edge=args.moge_max_edge,
+                      moge_tokens=args.moge_tokens)
+    return report
+
+
+def main() -> None:
+    args = parse_args()
+    import torch
+
+    start = time.perf_counter()
+    cv2.setNumThreads(1)
+    ids = read_pair_ids(args.scene / "pair.txt")
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("pair.txt must contain unique, nonempty view IDs")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.out.mkdir(parents=True, exist_ok=True)
+    if args.also_save_da3_dir and args.mode != "moge":
+        args.also_save_da3_dir.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        # Submit first so that even a one-thread pool has no dependencies on
+        # work queued behind a post-processing task.
+        sparse_future = pool.submit(load_observations, args, ids)
+        inputs = ((args.scene, vid, args.max_edge) for vid in ids)
+        views = list(_bounded_map(pool, 2 * args.workers, read_view, inputs))
+        setup_sec = time.perf_counter() - start
+        stats, times = generate(views, sparse_future, args, pool, device)
+        times["total_sec"] = time.perf_counter() - start
+        times["setup_sec"] = setup_sec
+        # Producer timing includes weight loading and pre-processing. Count
+        # only CPU work that extends the critical path beyond those stages.
+        times["unoverlapped_sec"] = times["total_sec"] - times["da3_sec"] - times["moge_sec"]
+        times["exposed_post_sec"] = times["unoverlapped_sec"] - setup_sec - times["model_import_sec"]
+        if args.resized_scene:
+            t = time.perf_counter()
+            export_resized_scene(args.scene, args.resized_scene, views, pool)
+            times["resized_scene_sec"] = time.perf_counter() - t
+
+    report = make_report(args, stats, times)
+    (args.out / "prior_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+    if args.also_save_da3_dir and args.mode != "moge":
+        side = [dict(s, edge_ratio=s.get("da3_edge_ratio", s["edge_ratio"])) for s in stats]
+        r2 = make_report(args, side, times)
+        r2.update(mode="da3", moge_model=None)
+        (args.also_save_da3_dir / "prior_report.json").write_text(json.dumps(r2, indent=2, allow_nan=False))
+    print(f"[DONE] mode={args.mode} med_sparse_rel={report['median_sparse_rel_err']} "
+          f"heldout={report['median_heldout_sparse_rel_err']} total={report['total_sec']}s", flush=True)
 
 
 if __name__ == "__main__":
