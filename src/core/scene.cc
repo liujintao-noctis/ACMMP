@@ -45,9 +45,10 @@ void ValidateOptions(const Options& o) {
                       o.external_prior_angle_sigma_deg + o.external_prior_depth_edge_rel +
                       o.external_prior_completion_conf)) ||
       o.apd_max_radius < 4 || o.apd_max_radius > 256 || o.apd_num_anchors < 1 ||
-      o.apd_num_anchors > 8 ||
+      o.apd_num_anchors > 8 || (o.apd_taps != 9 && o.apd_taps != 13 && o.apd_taps != 25) ||
       !(o.apd_strong_var > 0 && o.apd_center_weight >= 0 && o.apd_center_weight <= 1.f &&
-        o.apd_plane_rel > 0 &&
+        o.apd_plane_rel > 0 && o.apd_trigger_cost >= 0 && o.apd_trigger_cost <= 2.f &&
+        o.apd_min_conf >= 0 && o.apd_min_conf <= 1.f &&
         std::isfinite(o.apd_strong_var + o.apd_center_weight + o.apd_plane_rel)))
     throw Status{Error::kInvalidArgument, "invalid runtime or matching parameters", "initialize"};
 }

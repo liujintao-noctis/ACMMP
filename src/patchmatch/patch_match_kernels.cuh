@@ -1,10 +1,12 @@
 #pragma once
 #include "patchmatch/depth_filter.cuh"
 #include "patchmatch/patch_match_types.cuh"
+#include "patchmatch/plane_diffusion.cuh"
 #include "patchmatch/propagation.cuh"
 
 namespace acmmp::detail {
 // Upsample depth and normal together, with the same range and spatial weights.
+template <bool WithCost>
 __global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
   int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
   const auto& c = src->cameras[0];
@@ -14,7 +16,7 @@ __global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
   auto tex = src->images[0];
   float center = tex2D<float>(tex, x + .5f, y + .5f);
   float4 total = {};
-  float weight = 0;
+  float weight = 0, total_cost = 0;
   for (int j = -2; j <= 2; ++j)
     for (int i = -2; i <= 2; ++i) {
       const int r = int(v + .5f) + j, s = int(u + .5f) + i;
@@ -27,6 +29,7 @@ __global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
       total.y += a * q.y;
       total.z += a * q.z;
       total.w += a * q.w;
+      if constexpr (WithCost) total_cost += a * b.snapshot_cost[r * w + s];
       weight += a;
     }
   if (weight > 0 && Vec3DotVec3(total, total) > 0) {
@@ -36,9 +39,10 @@ __global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
     total = {};
   }
   b.planes[y * c.width + x] = total;
+  if constexpr (WithCost) b.cost[y * c.width + x] = weight > 0.f ? total_cost / weight : 2.f;
 }
 
-template <int Capacity>
+template <int Capacity, bool Masked = false>
 __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, bool initial) {
   int2 pt = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
   Lens c = src->cameras[0];
@@ -52,7 +56,8 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
                         b.ext_meta[i].z >= p.depth_min && b.ext_meta[i].z <= p.depth_max;
   const bool weak_prev = !initial || !(b.planes[i].w > 0) ||
                          !isfinite(b.planes[i].x + b.planes[i].y + b.planes[i].z);
-  const bool prefer_ext = have_ext && (weak_prev || b.cost[i] > p.ext_cost_thresh);
+  const bool use_cost = !Masked || p.has_initial_cost;
+  const bool prefer_ext = have_ext && (weak_prev || (use_cost && b.cost[i] > p.ext_cost_thresh));
   if (prefer_ext) {
     // Seed coherently from the aligned foundation-model plane with mild jitter.
     const float4 ep = b.ext_prior[i];
@@ -71,7 +76,18 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
     f.w = PlaneOffsetAtDepth(c, pt, f.w, f);
   }
   b.planes[i] = f;
-  b.cost[i] = InitialCostAndSupport<Capacity>(src->images, src->cameras, pt, f, b.selected + i, p);
+  float cost =
+      InitialCostAndSupport<Capacity, Masked>(src->images, src->cameras, pt, f, b.selected + i, p);
+  if constexpr (Masked) {
+    // A textureless pixel with a photometrically verified plane can only keep its
+    // previous evidence if other depth maps agree with the extrapolation here.
+    if (p.ext_diffuse && p.geom_consistency && p.has_initial_cost && !weak_prev && !prefer_ext &&
+        !b.selected[i] && p.reference[i].w < 1e-5f && b.cost[i] < kDiffusionDonorCost) {
+      b.selected[i] = DiffusedPlaneSupport(src, pt, f, p);
+      if (b.selected[i]) cost = b.cost[i];
+    }
+  }
+  b.cost[i] = cost;
   b.previous[i] = b.cost[i];
   SaveUniformState(rng, b.random[i]);
 }
@@ -81,20 +97,24 @@ __device__ int2 CheckerboardPixel(int color) {
   return make_int2(x, 2 * (blockIdx.y * blockDim.y + threadIdx.y) + ((x + color) & 1));
 }
 
-template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, bool UseApd = false>
+template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
 __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, PatchMatchParams p,
                                                        int iter, int color) {
   ReferenceTile tile;
   if constexpr (CachedGray) {
     extern __shared__ float reference_gray[];
     if constexpr (UseExtPrior) {
+      constexpr bool compact = ApdTaps == 9 || ApdTaps == 13;
+      const int weights = compact ? kSharedTapCount * blockDim.x * blockDim.y : 0;
       tile = LoadReferenceTileExt(src->images[0], b.ext_meta, src->cameras[0].width,
-                                  src->cameras[0].height, color, reference_gray);
+                                  src->cameras[0].height, color, reference_gray + weights);
+      if constexpr (compact)
+        CacheCenterWeights(tile, reference_gray, p, src->cameras[0], CheckerboardPixel(color));
     } else {
       tile = LoadReferenceTile(src->images[0], color, reference_gray);
     }
   }
-  PropagateAndRefine<Capacity, CachedGray, UseExtPrior, UseApd>(
+  PropagateAndRefine<Capacity, CachedGray, UseExtPrior, ApdTaps>(
       src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost, b.planes, b.cost,
       b.previous, b.random, b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile);
 }
@@ -104,12 +124,16 @@ __global__ void FilterDepth(Inputs* src, Buffers b, int color) {
 // A zero mask and no photometric support must not become a depth measurement.
 // Optionally fill high-confidence weak-texture pixels from the aligned external prior
 // using a sentinel cost (1.95) so geometry-verified and completed pixels remain distinguishable.
-__global__ void RejectUnsupported(Inputs* src, Buffers b, PatchMatchParams p, int n) {
+__global__ void RejectUnsupported(Inputs* src, Buffers b, PatchMatchParams p, int n,
+                                  bool final_output) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
+  // A positive seed in an unsupported flat patch must not validate another view.
+  // Leave the rest of the intermediate depth maps and final-only completion unchanged.
+  if (!final_output && p.reference[i].w >= 1e-5f) return;
   const bool unsupported = (b.selected[i] == 0 && b.cost[i] >= 2.f) || !(b.planes[i].w > 0.f);
   if (!unsupported) return;
-  if (p.use_ext_prior && p.ext_completion && b.ext_meta != nullptr) {
+  if (final_output && p.use_ext_prior && p.ext_completion && b.ext_meta != nullptr) {
     const float4 em = b.ext_meta[i];
     const float var_ref = p.reference[i].w;
     if (var_ref < p.ext_low_tex_var && em.x >= p.ext_completion_conf && em.y < 0.5f &&

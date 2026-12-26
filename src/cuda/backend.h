@@ -22,6 +22,10 @@ enum class Pass { Photo, Prior, Geometry };
 inline int InitialTopK(int configured, int sources) {
   return configured == 0 || configured > sources ? sources : configured;
 }
+inline int ApdAnchorLimit(const Options& o, bool final_level) {
+  if (!final_level && o.apd_taps != 25 && o.apd_num_anchors > 4) return 4;
+  return o.apd_num_anchors;
+}
 struct Job {
   size_t view_index = 0;
   int level, round;

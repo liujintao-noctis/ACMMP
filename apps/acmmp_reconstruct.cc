@@ -1,18 +1,24 @@
+#include <cmath>
 #include <iostream>
 #include <map>
 #include <thread>
 
-#include "io/config_reader.h"
-#include "io/scene_io.h"
+#include "patchmatch/apd_config.h"
 int main(int argc, char** argv) {
   using namespace acmmp;
   try {
     if (argc == 1 || std::string(argv[1]) == "--help") {
       std::cout << "acmmp_reconstruct --input DIR --output NEW_DIR [--config YAML] [--cpu-threads "
-                   "N] [--gpu-streams N] [--gpu-memory-mb N] [--profile FILE] [--max-size N] "
+                   "N] [--gpu-streams N] [--gpu-memory-mb N] [--host-memory-mb N] [--profile FILE] "
+                   "[--max-size N] "
                    "[--device N] [--save-cost 1] [--priors DIR] [--fusion-mode 0|1] "
                    "[--edge-aware-prior 0|1] [--low-light-clahe 0|1] [--use-external-prior 0|1] "
-                   "[--ext-edge-mask 0|1] [--ext-completion 0|1] [--ext-weight F] [--ext-apd 0|1]\nACMMP DIR\n"
+                   "[--ext-edge-mask 0|1] [--ext-completion 0|1] [--ext-weight F] [--ext-apd 0|1] "
+                   "[--apd-taps 9|13|25] [--apd-trigger-cost F] [--apd-min-conf F] "
+                   "[--apd-plane-rel F] [--apd-num-anchors N] [--apd-max-radius N] "
+                   "[--apd-strong-var F] [--apd-center-weight F] [--ext-low-tex-var F] "
+                   "[--ext-cost-thresh F] [--ext-diffuse 0|1]\nACMMP DIR\n"
+                   "Use 9 or 13 taps for soft-gated APD. 25 preserves legacy APD (default).\n"
                    "--max-size 0 preserves input resolution (default). Use 2..65535 to cap "
                    "the long edge. At most four pyramid levels.\n";
       return argc == 1 ? 1 : 0;
@@ -38,13 +44,14 @@ int main(int argc, char** argv) {
       options.top_k = 0;
     io::OutputOptions flags;
     flags.save_cost = legacy;
-    if (args.count("--config")) io::LoadReconstructionConfig(get("--config"), options, flags);
+    if (args.count("--config")) io::LoadPatchMatchConfig(get("--config"), options, flags);
     auto num = [&](const char* key, int& x) {
       if (args.count(key)) x = io::ParseInteger(get(key));
     };
     num("--cpu-threads", options.cpu_threads);
     num("--gpu-streams", options.gpu_streams);
     num("--gpu-memory-mb", options.gpu_memory_budget_mb);
+    num("--host-memory-mb", options.host_memory_budget_mb);
     num("--device", options.device_id);
     num("--max-size", options.max_image_size);
     if (args.count("--profile")) options.profile_path = get("--profile");
@@ -66,6 +73,25 @@ int main(int argc, char** argv) {
       options.external_prior_weight = std::stof(get("--ext-weight"));
     if (args.count("--ext-apd"))
       options.external_prior_apd = io::ParseFlag(get("--ext-apd"));
+    num("--apd-taps", options.apd_taps);
+    num("--apd-num-anchors", options.apd_num_anchors);
+    num("--apd-max-radius", options.apd_max_radius);
+    auto real = [&](const char* key, float& x) {
+      if (!args.count(key)) return;
+      const auto value = get(key);
+      size_t end = 0;
+      x = std::stof(value, &end);
+      if (end != value.size() || !std::isfinite(x)) throw std::invalid_argument(key);
+    };
+    real("--apd-trigger-cost", options.apd_trigger_cost);
+    real("--apd-min-conf", options.apd_min_conf);
+    real("--apd-plane-rel", options.apd_plane_rel);
+    real("--apd-strong-var", options.apd_strong_var);
+    real("--apd-center-weight", options.apd_center_weight);
+    real("--ext-low-tex-var", options.external_prior_low_tex_var);
+    real("--ext-cost-thresh", options.external_prior_cost_thresh);
+    if (args.count("--ext-diffuse"))
+      options.external_prior_diffuse = io::ParseFlag(get("--ext-diffuse"));
     if (!args.empty()) throw std::invalid_argument(args.begin()->first);
     options.scratch_directory = output;
     options.diagnostics_directory = output + "/intermediate";
