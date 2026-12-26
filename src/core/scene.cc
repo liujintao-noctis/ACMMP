@@ -23,7 +23,13 @@ void ValidateOptions(const Options& o) {
         angle(f.weak_tex_max_normal_angle_deg) && f.weak_tex_min_views >= 3 &&
         views(f.weak_tex_min_views) && f.prior_min_conf >= 0.f && f.prior_min_conf <= 1.f &&
         f.prior_max_rel_depth_error > 0.f && f.prior_max_rel_depth_error < 1.f &&
-        angle(f.prior_max_normal_angle_deg) && f.prior_min_views >= 2 && views(f.prior_min_views)))
+        angle(f.prior_max_normal_angle_deg) && f.prior_min_views >= 2 && views(f.prior_min_views) &&
+        f.max_plane_dist_ratio >= 0.f && f.max_plane_dist_ratio < 1.f &&
+        f.max_plane_dist_m >= 0.f && std::isfinite(f.max_plane_dist_m) &&
+        f.weak_tex_max_var >= 0.f && std::isfinite(f.weak_tex_max_var) &&
+        f.dedup_cell_scale >= 0.f && std::isfinite(f.dedup_cell_scale) &&
+        f.dedup_normal_deg >= 0.f && f.dedup_normal_deg <= 90.f &&
+        (!f.decouple_support_dedup || f.dedup_normal_deg > 0.f)))
     throw Status{Error::kInvalidArgument, "invalid weighted fusion parameters", "initialize"};
   if (o.device_id < 0 || o.cpu_threads < 0 || o.gpu_streams < 0 || o.gpu_memory_budget_mb < 0 ||
       o.gpu_memory_reserve_mb < 0 || o.host_memory_budget_mb <= 0 || o.max_image_size > 65535 ||

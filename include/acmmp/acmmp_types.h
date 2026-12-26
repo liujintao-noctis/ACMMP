@@ -139,6 +139,16 @@ struct Options {
     // Optional borrowed priors in frame order, aligned to the final depth maps.
     // Camera-space normals, confidence and edges are required for completion.
     std::vector<PriorView> priors;
+
+    // Optional refinements for fusion_mode == 1. Distances use the input scale.
+    bool subpixel_match = false;
+    float max_plane_dist_ratio = 0.f;  // Fraction of predicted source Z. Zero disables this cap.
+    float max_plane_dist_m = 0.f;      // Only set for metric scenes. Both caps apply if enabled.
+    float weak_tex_max_var = 0.f;      // 3x3 grayscale variance, [0,255] intensity units squared.
+    bool robust_3d_fusion = false;
+    bool decouple_support_dedup = false;
+    float dedup_cell_scale = 0.f;   // Radius in pixel footprints. Zero selects one footprint.
+    float dedup_normal_deg = 35.f;  // Only merge surfaces with more closely aligned normals.
   } fusion;
 };
 
