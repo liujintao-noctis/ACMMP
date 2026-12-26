@@ -11,6 +11,20 @@
 #include "core/reconstruction_internal.h"
 namespace acmmp::detail {
 void ValidateOptions(const Options& o) {
+  const auto& f = o.fusion;
+  auto views = [](int n) { return n >= 1 && n <= 32; };
+  auto angle = [](float degrees) { return degrees > 0.f && degrees <= 180.f; };
+  if (!(f.min_view_cos >= 0.f && f.min_view_cos <= 1.f && f.max_depth_grad_rel >= 0.f &&
+        std::isfinite(f.max_depth_grad_rel) && views(f.edge_min_consistent_views) &&
+        f.edge_max_cost >= 0.f && f.edge_max_cost <= 2.f && f.high_cost_thresh >= 0.f &&
+        f.high_cost_thresh <= 2.f && views(f.high_cost_min_views) &&
+        f.max_free_space_violation_ratio >= 0.f && f.max_free_space_violation_ratio <= 1.f &&
+        f.weak_tex_max_rel_depth_error >= 0.f && f.weak_tex_max_rel_depth_error < 1.f &&
+        angle(f.weak_tex_max_normal_angle_deg) && f.weak_tex_min_views >= 3 &&
+        views(f.weak_tex_min_views) && f.prior_min_conf >= 0.f && f.prior_min_conf <= 1.f &&
+        f.prior_max_rel_depth_error > 0.f && f.prior_max_rel_depth_error < 1.f &&
+        angle(f.prior_max_normal_angle_deg) && f.prior_min_views >= 2 && views(f.prior_min_views)))
+    throw Status{Error::kInvalidArgument, "invalid weighted fusion parameters", "initialize"};
   if (o.device_id < 0 || o.cpu_threads < 0 || o.gpu_streams < 0 || o.gpu_memory_budget_mb < 0 ||
       o.gpu_memory_reserve_mb < 0 || o.host_memory_budget_mb <= 0 || o.max_image_size > 65535 ||
       o.max_image_size < 0 || o.max_image_size == 1 || o.min_scale_size < 2 || o.patch_size < 3 ||
