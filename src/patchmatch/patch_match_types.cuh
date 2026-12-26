@@ -20,10 +20,13 @@ struct PatchMatchParams {
   float ext_depth_sigma_rel, ext_angle_sigma_rad, ext_depth_edge_rel, ext_completion_conf;
   const float4* ext_prior;
   const float4* ext_meta;
-  bool ext_apd;
+  bool has_initial_cost;
   int apd_max_radius, apd_num_anchors;
   float apd_strong_var, apd_center_weight, apd_plane_rel;
   const short2* apd_anchors;
+  int apd_taps;
+  float apd_trigger_cost, apd_min_conf;
+  bool ext_diffuse;
 };
 struct Inputs {
   Lens cameras[33];

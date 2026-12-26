@@ -14,7 +14,7 @@ __device__ __forceinline__ float ExtPriorFactor(float alpha, float ext_z, float4
   return (1.f - alpha) + alpha * (0.25f + 0.75f * g);
 }
 
-template <bool CachedGray, bool UseExtPrior = false, bool UseApd = false>
+template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0>
 __device__ void RefinePlane(const cudaTextureObject_t* images,
                             const cudaTextureObject_t* depth_images, const Lens* cameras,
                             float4* plane_hypothesis, float* depth, float* cost,
@@ -22,8 +22,8 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
                             const float weight_norm, float4* prior_planes,
                             unsigned int* plane_masks, float* restricted_cost,
                             unsigned int& support, const int2 p, const PatchMatchParams params,
-                            const ReferenceTile& tile, float ext_alpha = 0.f,
-                            float ext_z = 0.f, float4 ext_plane = {}) {
+                            const ReferenceTile& tile, float ext_alpha = 0.f, float ext_z = 0.f,
+                            float4 ext_plane = {}) {
   float perturbation = 0.02f;
   const int center = p.y * cameras[0].width + p.x;
 
@@ -82,7 +82,7 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
     unsigned int valid_views = 0;
     for (int j = 0; j < params.num_images - 1; ++j) {
       if (view_weights[j] > 0) {
-        float ncc = BilateralNccCost<CachedGray, UseExtPrior, UseApd>(
+        float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps>(
             images[0], cameras[0], images[j + 1], cameras[j + 1], j + 1, p, temp_plane_hypothesis,
             params, tile);
         if (ncc < 2.f) SetViewBit(valid_views, j);

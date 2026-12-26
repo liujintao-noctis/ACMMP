@@ -5,6 +5,12 @@ namespace acmmp::detail {
 constexpr int kGrayHalo = 5;
 constexpr int kSharedPatchSize = 2 * kGrayHalo + 1;
 constexpr int kSharedPatchIncrement = 2;
+constexpr int kSharedSide = 2 * kGrayHalo / kSharedPatchIncrement + 1;
+constexpr int kSharedTapCount = kSharedSide * kSharedSide;
+
+constexpr size_t ReferenceWeightBytes(CudaTile block) {
+  return sizeof(float) * block.width * block.height * kSharedTapCount;
+}
 
 constexpr size_t ReferenceTileBytes(CudaTile block) {
   return sizeof(float) * (block.width + 2 * kGrayHalo) * (block.height + kGrayHalo);
@@ -22,6 +28,7 @@ struct ReferenceTile {
   const uint8_t* ext_edge = nullptr;
   int2 origin{};
   int stride = 0;
+  const float* weights = nullptr;
 
   template <bool Cached>
   __device__ __forceinline__ float Sample(cudaTextureObject_t ref, int2 pixel) const {

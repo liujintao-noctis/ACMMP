@@ -51,7 +51,7 @@ __device__ __forceinline__ int FindNearCandidate(const float* costs, int width, 
   return best.y * width + best.x;
 }
 
-template <int Capacity, bool CachedGray, bool UseExtPrior = false, bool UseApd = false>
+template <int Capacity, bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0>
 __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
                                    const cudaTextureObject_t* depths, const Lens* cameras,
                                    const float4* plane_hypotheses, const float* costs,
@@ -79,9 +79,8 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
   float cost_array[8][Capacity];
   for (int i = 0; i < 8; ++i) {
     if (positions[i] >= 0)
-      ComputeSourceCosts<CachedGray, UseExtPrior, UseApd>(images, cameras, p,
-                                                          plane_hypotheses[positions[i]],
-                                                          cost_array[i], params, tile);
+      ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps>(
+          images, cameras, p, plane_hypotheses[positions[i]], cost_array[i], params, tile);
   }
 
   // Multi-hypothesis Joint View Selection
@@ -176,7 +175,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
   unsigned int support = 0;
   for (int i = 0; i < params.num_images - 1; ++i) {
     if (view_weights[i] == 0) continue;
-    float ncc = BilateralNccCost<CachedGray, UseExtPrior, UseApd>(
+    float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps>(
         images[0], cameras[0], images[i + 1], cameras[i + 1], i + 1, p, plane_hypotheses[center],
         params, tile);
     if (ncc < 2.f) SetViewBit(support, i);
@@ -313,10 +312,10 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
       if (view_weights[j] > 0 && cost_array[accepted_neighbor][j] < 2.f) SetViewBit(support, j);
   }
 
-  RefinePlane<CachedGray, UseExtPrior, UseApd>(
+  RefinePlane<CachedGray, UseExtPrior, ApdTaps>(
       images, depths, cameras, &plane_hypotheses_now, &depth_now, &cost_now, &state, view_weights,
-      weight_norm, prior_planes, plane_masks, &restricted_cost, support, p, params, tile,
-      ext_alpha, ext_z, ext_plane);
+      weight_norm, prior_planes, plane_masks, &restricted_cost, support, p, params, tile, ext_alpha,
+      ext_z, ext_plane);
 
   SaveUniformState(state, rand_states[center]);
   if (!params.hierarchy || cost_now < pre_costs[center] - 0.1f ||

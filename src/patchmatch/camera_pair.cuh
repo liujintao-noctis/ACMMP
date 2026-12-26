@@ -97,4 +97,9 @@ __device__ void ComputeHomography(const Lens& ref_camera, const Lens& src_camera
   H[8] = src_camera.K[8] * tmp[8];
 }
 
+__device__ float2 WarpPixelToSource(const float* H, const int2 p) {
+  float z = H[6] * p.x + H[7] * p.y + H[8];
+  return make_float2((H[0] * p.x + H[1] * p.y + H[2]) / z, (H[3] * p.x + H[4] * p.y + H[5]) / z);
+}
+
 }  // namespace acmmp::detail

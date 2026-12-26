@@ -168,11 +168,23 @@ class Engine final : public Backend {
          const LevelPlan& plan, UpdateLaunch launch)
       : options_(o), stats_(stats), launch_(launch), capacity_(size_t(width) * height) {
     tex_limit_ = plan.texture_limit;
+    workspace_bytes_ = plan.streams * plan.workspace;
+    // Compact APD stores a coalesced count plane followed by k planes of short offsets.
+    const int anchor_slots = o.apd_num_anchors + (o.apd_taps != 25);
+    if (o.use_external_prior && o.external_prior_apd && o.apd_taps != 25) {
+      const size_t extra = capacity_ * anchor_slots * sizeof(short2);
+      workspace_bytes_ += plan.streams * extra;
+      const size_t reserved = workspace_bytes_ + 32 * MiB;
+      if (reserved + 2 * views * plan.streams * plan.texture > plan.available)
+        throw Status{Error::kResource, "GPU budget insufficient for compact APD", "allocate"};
+      tex_limit_ = std::min(tex_limit_, (plan.available - reserved) / plan.texture);
+      stats.levels.back().workspace_bytes += extra;
+      stats.levels.back().texture_limit = tex_limit_;
+    }
     for (int i = 0; i < plan.streams; i++)
       slots_.push_back(std::make_unique<Workspace>(capacity_, views, o.use_external_prior,
-                                                   o.external_prior_apd, o.apd_num_anchors));
+                                                   o.external_prior_apd, anchor_slots));
     texture_bytes_ = plan.texture;
-    workspace_bytes_ = plan.streams * plan.workspace;
   }
   void ResetCache() override {
     // Image addresses stay immutable within a scale. Invalidate depth versions
@@ -221,7 +233,13 @@ class Engine final : public Backend {
         upload(b.mask, job.prior->mask.data(), n);
       }
       const bool use_ext = o.use_external_prior && w.has_ext && job.ext_prior && job.ext_meta;
+      const bool use_apd = use_ext && o.external_prior_apd && w.has_apd;
+      const bool compact = use_apd && o.apd_taps != 25;
       if (use_ext) {
+        // A stream slot can hold a different view's costs. Transfer this view's own
+        // costs and resample them with the same weights as its planes on a scale change.
+        if ((compact || o.external_prior_diffuse) && job.initial && job.cost && !job.prior)
+          upload(upsample ? b.snapshot_cost : b.cost, job.cost, size_t(job.prev_w) * job.prev_h);
         upload(b.ext_prior, job.ext_prior, 4 * n);
         upload(b.ext_meta, job.ext_meta, 4 * n);
       }
@@ -254,14 +272,17 @@ class Engine final : public Backend {
                               o.external_prior_completion_conf,
                               use_ext ? b.ext_prior : nullptr,
                               use_ext ? b.ext_meta : nullptr,
-                              use_ext && o.external_prior_apd && w.has_apd,
+                              job.initial != nullptr && job.cost != nullptr,
                               o.apd_max_radius,
-                              o.apd_num_anchors,
+                              ApdAnchorLimit(o, job.final_level),
                               o.apd_strong_var,
                               o.apd_center_weight,
                               o.apd_plane_rel,
-                              (use_ext && o.external_prior_apd && w.has_apd) ? b.apd_anchors
-                                                                             : nullptr};
+                              use_apd ? b.apd_anchors : nullptr,
+                              use_apd ? o.apd_taps : 0,
+                              o.apd_trigger_cost,
+                              o.apd_min_conf,
+                              use_ext && o.external_prior_diffuse};
       w.inputs.Record(s);
       const bool reject_unsupported = job.final_level && job.round == o.geometric_iterations &&
                                       (job.pass != Pass::Photo || !job.run_delaunay);

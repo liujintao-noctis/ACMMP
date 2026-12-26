@@ -1,15 +1,11 @@
 #pragma once
 #include <cfloat>
 
+#include "patchmatch/apd.cuh"
 #include "patchmatch/camera_pair.cuh"
 #include "patchmatch/plane_hypothesis.cuh"
 #include "patchmatch/shared_tile.cuh"
 namespace acmmp::detail {
-__device__ float2 WarpPixelToSource(const float* H, const int2 p) {
-  float z = H[6] * p.x + H[7] * p.y + H[8];
-  return make_float2((H[0] * p.x + H[1] * p.y + H[2]) / z, (H[3] * p.x + H[4] * p.y + H[5]) / z);
-}
-
 __device__ float4 CameraNormalToWorld(const Lens camera, float4 plane_hypothesis) {
   float4 transformed_normal;
   transformed_normal.x = camera.R[0] * plane_hypothesis.x + camera.R[3] * plane_hypothesis.y +
@@ -44,8 +40,7 @@ __device__ float ComputeBilateralWeight(const float x_dist, const float y_dist, 
 }
 
 __device__ __forceinline__ float ExtTapWeight(const PatchMatchParams& p, int w, int h,
-                                                float4 center_meta, int cx, int cy, int tx,
-                                                int ty) {
+                                              float4 center_meta, int cx, int cy, int tx, int ty) {
   if (!p.use_ext_prior || !p.ext_edge_mask || !p.ext_meta) return 1.f;
   if (tx == cx && ty == cy) return 1.f;
   if (tx < 0 || tx >= w || ty < 0 || ty >= h) return 1.f;
@@ -58,8 +53,8 @@ __device__ __forceinline__ float ExtTapWeight(const PatchMatchParams& p, int w, 
 }
 
 __device__ __forceinline__ float ExtTapWeightCached(const PatchMatchParams& p, float4 center_meta,
-                                                      int cx, int cy, int2 tap_pt,
-                                                      const ReferenceTile& tile) {
+                                                    int cx, int cy, int2 tap_pt,
+                                                    const ReferenceTile& tile) {
   if (!p.ext_edge_mask) return 1.f;
   if (tap_pt.x == cx && tap_pt.y == cy) return 1.f;
   float tap_z = 0.f;
@@ -72,104 +67,31 @@ __device__ __forceinline__ float ExtTapWeightCached(const PatchMatchParams& p, f
   return 1.f;
 }
 
-// Precompute up to apd_num_anchors edge-safe, same-plane, strong-texture anchor pixels per
-// weak-texture pixel (APD-MVS idea accelerated with aligned DA3/MoGe depth, normal & edge prior).
-__global__ void BuildApdAnchors(Inputs* src, Buffers b, PatchMatchParams p) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  const Lens& c = src->cameras[0];
-  if (x >= c.width || y >= c.height || !b.apd_anchors) return;
-  const int idx = y * c.width + x;
-  const int k_num = p.apd_num_anchors;
-  short2* out = b.apd_anchors + size_t(idx) * k_num;
-  for (int k = 0; k < k_num; ++k) out[k] = make_short2(-1, -1);
-  if (!p.use_ext_prior || !p.ext_apd || !b.ext_meta || !b.ext_prior) return;
-  if (p.reference[idx].w >= p.ext_low_tex_var) return;
-  const float4 cm = __ldg(&b.ext_meta[idx]);
-  if (!(cm.x > 0.05f && cm.z >= p.depth_min && cm.z <= p.depth_max)) return;
-  const float4 nc = __ldg(&b.ext_prior[idx]);
-  const float rx0 = (x - c.K[2]) / c.K[0];
-  const float ry0 = (y - c.K[5]) / c.K[4];
-  const float xc = cm.z * rx0, yc = cm.z * ry0, zc = cm.z;
-  const float dc = -(nc.x * xc + nc.y * yc + nc.z * zc);
-  const float jitter = 0.13f * float((x * 7 + y * 13) & 7);
-  const float inv_k = (2.f * 3.1415926535f) / float(k_num);
-  const int margin = 3;
-  for (int k = 0; k < k_num; ++k) {
-    const float ang = float(k) * inv_k + jitter;
-    const float dx = cosf(ang), dy = sinf(ang);
-    float prev_z = cm.z;
-    for (int r = 4; r <= p.apd_max_radius; r += (r < 20 ? 2 : 3)) {
-      const int qx = int(rintf(x + dx * r));
-      const int qy = int(rintf(y + dy * r));
-      if (qx < margin || qy < margin || qx >= c.width - margin || qy >= c.height - margin) break;
-      const int qidx = qy * c.width + qx;
-      const float4 qm = __ldg(&b.ext_meta[qidx]);
-      if (cm.y < 0.5f && qm.y >= 0.5f) break;
-      if (qm.z > 0.f && fabsf(qm.z - prev_z) > p.ext_depth_edge_rel * prev_z) break;
-      if (!(qm.z >= p.depth_min && qm.z <= p.depth_max)) continue;
-      prev_z = qm.z;
-      if (p.reference[qidx].w < p.apd_strong_var) continue;
-      const float xq = qm.z * (qx - c.K[2]) / c.K[0];
-      const float yq = qm.z * (qy - c.K[5]) / c.K[4];
-      const float plane_err = fabsf(nc.x * xq + nc.y * yq + nc.z * qm.z + dc);
-      if (plane_err > p.apd_plane_rel * cm.z) continue;
-      const float4 nq = __ldg(&b.ext_prior[qidx]);
-      if (nc.x * nq.x + nc.y * nq.y + nc.z * nq.z < 0.9063f) continue;
-      out[k] = make_short2(static_cast<short>(qx), static_cast<short>(qy));
-      break;
+// Every hypothesis at a pixel reuses the same bilateral factors and prior mask.
+// Keep each tap contiguous across the block. Each lane reads only its own writes.
+__device__ __forceinline__ void CacheCenterWeights(ReferenceTile& tile, float* storage,
+                                                   const PatchMatchParams& params, const Lens& c,
+                                                   int2 p) {
+  if (p.x >= c.width || p.y >= c.height) return;
+  const int index = p.y * c.width + p.x;
+  const float center = params.reference[index].x;
+  const float4 meta = params.ext_meta[index];
+  float* weights = storage + threadIdx.y * blockDim.x + threadIdx.x;
+  tile.weights = weights;
+  const int stride = blockDim.x * blockDim.y;
+#pragma unroll 1
+  for (int i = -kGrayHalo; i <= kGrayHalo; i += kSharedPatchIncrement) {
+#pragma unroll
+    for (int j = -kGrayHalo; j <= kGrayHalo; j += kSharedPatchIncrement) {
+      const int2 q = make_int2(p.x + i, p.y + j);
+      const float mask = ExtTapWeightCached(params, meta, p.x, p.y, q, tile);
+      const float ref = tile.Sample<true>(0, q);
+      *weights =
+          mask ? ComputeBilateralWeight(i, j, ref, center, params.sigma_spatial, params.sigma_color)
+               : -1.f;
+      weights += stride;
     }
   }
-}
-
-__device__ __forceinline__ float ApdAnchorNccCost(const cudaTextureObject_t ref_image,
-                                                  const cudaTextureObject_t src_image,
-                                                  const Lens src_camera, const float* H,
-                                                  const int2 p, int ref_width,
-                                                  const PatchMatchParams& params,
-                                                  int& valid_anchors) {
-  valid_anchors = 0;
-  const int k_num = params.apd_num_anchors;
-  const short2* anchors = params.apd_anchors + size_t(p.y * ref_width + p.x) * k_num;
-  float strong_cost = 0.f;
-  constexpr float kInv25 = 1.f / 25.f;
-  for (int k = 0; k < k_num; ++k) {
-    const short2 q = anchors[k];
-    if (q.x < 0) continue;
-    const int2 qi = make_int2(q.x, q.y);
-    const float zq = H[6] * qi.x + H[7] * qi.y + H[8];
-    if (!(zq > 0.f) || !isfinite(zq)) continue;
-    const float2 sq = WarpPixelToSource(H, qi);
-    if (!(sq.x >= 2.f && sq.x < src_camera.width - 2.f && sq.y >= 2.f &&
-          sq.y < src_camera.height - 2.f))
-      continue;
-    float sum_r = 0.f, sum_rr = 0.f, sum_s = 0.f, sum_ss = 0.f, sum_rs = 0.f;
-    for (int i = -2; i <= 2; ++i) {
-      for (int j = -2; j <= 2; ++j) {
-        const int2 rp = make_int2(qi.x + i, qi.y + j);
-        const float rv = tex2D<float>(ref_image, rp.x + 0.5f, rp.y + 0.5f);
-        const float2 sp = WarpPixelToSource(H, rp);
-        const float sv = tex2D<float>(src_image, sp.x + 0.5f, sp.y + 0.5f);
-        sum_r += rv;
-        sum_rr += rv * rv;
-        sum_s += sv;
-        sum_ss += sv * sv;
-        sum_rs += rv * sv;
-      }
-    }
-    sum_r *= kInv25;
-    sum_rr *= kInv25;
-    sum_s *= kInv25;
-    sum_ss *= kInv25;
-    sum_rs *= kInv25;
-    const float var_r = sum_rr - sum_r * sum_r;
-    const float var_s = sum_ss - sum_s * sum_s;
-    if (var_r < 1e-5f || var_s < 1e-5f) continue;
-    const float cov = sum_rs - sum_r * sum_s;
-    strong_cost += max(0.f, min(2.f, 1.f - cov / sqrtf(var_r * var_s)));
-    ++valid_anchors;
-  }
-  return valid_anchors > 0 ? strong_cost / float(valid_anchors) : 2.f;
 }
 
 // Reference statistics depend only on the pixel and the scale, not on the
@@ -206,19 +128,21 @@ __global__ void ComputeReferencePatchStats(Inputs* src, PatchMatchParams p) {
   square *= inv;
   p.reference[y * c.width + x] = make_float4(center, inv, sum, hi > lo ? square - sum * sum : 0.f);
 }
-template <bool CachedGray = false, bool UseExtPrior = false, bool UseApd = false>
+template <bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
 __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Lens ref_camera,
                                   const cudaTextureObject_t src_image, const Lens src_camera,
                                   int source, const int2 p, const float4 plane_hypothesis,
                                   const PatchMatchParams params, const ReferenceTile& tile = {}) {
   const float cost_max = 2.0f;
-  int radius = params.patch_size / 2;
+  constexpr bool compact = ApdTaps == 9 || ApdTaps == 13;
+  const int radius = CachedGray && compact ? kGrayHalo : params.patch_size / 2;
+  const int increment = CachedGray && compact ? kSharedPatchIncrement : params.radius_increment;
 
   float H[9];
   ComputeHomography(ref_camera, src_camera, params.pairs[source - 1], plane_hypothesis, H);
   // Z_source/Z_reference is affine over this sampled rectangle. Its
   // minimum occurs at a corner. Check once, before any texture lookup.
-  const int last = (2 * radius / params.radius_increment) * params.radius_increment - radius;
+  const int last = (2 * radius / increment) * increment - radius;
   const int xmin = p.x + (H[6] < 0 ? last : -radius);
   const int ymin = p.y + (H[7] < 0 ? last : -radius);
   const float z_min = H[6] * xmin + H[7] * ymin + H[8];
@@ -229,81 +153,113 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
   }
 
   {
-    const float4 r = params.reference[p.y * ref_camera.width + p.x];
+    const int index = p.y * ref_camera.width + p.x;
+    const float4 r = params.reference[index];
     const float ref_center_pix = r.x, inv_bilateral_weight_sum = r.y, sum_ref = r.z, var_ref = r.w;
     int apd_valid = 0;
     float apd_cost = cost_max;
-    if constexpr (UseApd) {
-      if (params.ext_apd && params.apd_anchors != nullptr && var_ref < params.ext_low_tex_var) {
-        apd_cost = ApdAnchorNccCost(ref_image, src_image, src_camera, H, p, ref_camera.width,
-                                    params, apd_valid);
+    if constexpr (ApdTaps == 25) {
+      if (var_ref < params.ext_low_tex_var) {
+        const int k = params.apd_num_anchors;
+        apd_cost = ApdAnchorNccCost<25>(ref_image, src_image, src_camera, H, p,
+                                        params.apd_anchors + size_t(index) * k, k, 1, apd_valid);
         if (var_ref < 1e-5f) return apd_valid > 0 ? apd_cost : cost_max;
       }
     }
-    if (var_ref < 1e-5f) return cost_max;
-    const float4 center_meta = (UseExtPrior && params.use_ext_prior && params.ext_meta)
-                                   ? __ldg(&params.ext_meta[p.y * ref_camera.width + p.x])
-                                   : make_float4(0, 0, 0, 0);
-    float sum_src = 0, sum_src_src = 0, sum_ref_src = 0;
-    float src_lo = FLT_MAX, src_hi = -FLT_MAX;
-    for (int i = -radius; i < radius + 1; i += params.radius_increment) {
-      float sum_src_row = 0.0f;
-      float sum_src_src_row = 0.0f;
-      float sum_ref_src_row = 0.0f;
-
-      for (int j = -radius; j < radius + 1; j += params.radius_increment) {
-        const int2 ref_pt = make_int2(p.x + i, p.y + j);
-        float mask = 1.f;
-        if constexpr (UseExtPrior) {
-          if constexpr (CachedGray) {
-            mask = ExtTapWeightCached(params, center_meta, p.x, p.y, ref_pt, tile);
-          } else {
-            mask = ExtTapWeight(params, ref_camera.width, ref_camera.height, center_meta, p.x, p.y,
-                                ref_pt.x, ref_pt.y);
-          }
-          if (mask == 0.f) continue;
-        }
-        const float ref_pix = tile.Sample<CachedGray>(ref_image, ref_pt);
-        const float2 src_pt = WarpPixelToSource(H, ref_pt);
-        const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
-        src_lo = fminf(src_lo, src_pix);
-        src_hi = fmaxf(src_hi, src_pix);
-
-        const float weight = mask * ComputeBilateralWeight(i, j, ref_pix, ref_center_pix,
-                                                           params.sigma_spatial, params.sigma_color);
-        sum_src_row += weight * src_pix;
-        sum_src_src_row += weight * src_pix * src_pix;
-        sum_ref_src_row += weight * ref_pix * src_pix;
-      }
-
-      sum_src += sum_src_row;
-      sum_src_src += sum_src_src_row;
-      sum_ref_src += sum_ref_src_row;
-    }
     float center_cost = cost_max;
-    if (src_hi > src_lo) {
-      sum_src *= inv_bilateral_weight_sum;
-      sum_src_src *= inv_bilateral_weight_sum;
-      sum_ref_src *= inv_bilateral_weight_sum;
-      const float var_src = sum_src_src - sum_src * sum_src;
-      const float kMinVar = 1e-5f;
-      if (var_ref >= kMinVar && var_src >= kMinVar) {
-        const float covar_src_ref = sum_ref_src - sum_ref * sum_src;
-        const float var_ref_src = sqrt(var_ref * var_src);
-        center_cost = max(0.0f, min(cost_max, 1.0f - covar_src_ref / var_ref_src));
+    if (var_ref >= 1e-5f) {
+      const float4 center_meta = (UseExtPrior && !(CachedGray && compact) && params.ext_meta)
+                                     ? __ldg(&params.ext_meta[index])
+                                     : make_float4(0, 0, 0, 0);
+      float sum_src = 0, sum_src_src = 0, sum_ref_src = 0;
+      float src_lo = FLT_MAX, src_hi = -FLT_MAX;
+      for (int i = -radius; i < radius + 1; i += increment) {
+        float sum_src_row = 0.0f;
+        float sum_src_src_row = 0.0f;
+        float sum_ref_src_row = 0.0f;
+
+        // A full six-tap row would exceed the SM61 register budget of a two-block launch.
+        constexpr int kUnroll = CachedGray && compact ? 2 : 1;
+#pragma unroll kUnroll
+        for (int j = -radius; j < radius + 1; j += increment) {
+          const int2 ref_pt = make_int2(p.x + i, p.y + j);
+          float weight;
+          if constexpr (CachedGray && compact) {
+            const int tap = (i + radius) / increment * kSharedSide + (j + radius) / increment;
+            weight = tile.weights[tap * blockDim.x * blockDim.y];
+            if (weight < 0.f) continue;
+          } else if constexpr (UseExtPrior) {
+            float mask;
+            if constexpr (CachedGray) {
+              mask = ExtTapWeightCached(params, center_meta, p.x, p.y, ref_pt, tile);
+            } else {
+              mask = ExtTapWeight(params, ref_camera.width, ref_camera.height, center_meta, p.x,
+                                  p.y, ref_pt.x, ref_pt.y);
+            }
+            if (mask == 0.f) continue;
+          }
+          const float ref_pix = tile.Sample<CachedGray>(ref_image, ref_pt);
+          const float2 src_pt = WarpPixelToSource(H, ref_pt);
+          const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
+          src_lo = fminf(src_lo, src_pix);
+          src_hi = fmaxf(src_hi, src_pix);
+
+          if constexpr (!(CachedGray && compact))
+            weight = ComputeBilateralWeight(i, j, ref_pix, ref_center_pix, params.sigma_spatial,
+                                            params.sigma_color);
+          sum_src_row += weight * src_pix;
+          sum_src_src_row += weight * src_pix * src_pix;
+          sum_ref_src_row += weight * ref_pix * src_pix;
+        }
+
+        sum_src += sum_src_row;
+        sum_src_src += sum_src_src_row;
+        sum_ref_src += sum_ref_src_row;
+      }
+      if (src_hi > src_lo) {
+        sum_src *= inv_bilateral_weight_sum;
+        sum_src_src *= inv_bilateral_weight_sum;
+        sum_ref_src *= inv_bilateral_weight_sum;
+        const float var_src = sum_src_src - sum_src * sum_src;
+        const float kMinVar = 1e-5f;
+        if (var_ref >= kMinVar && var_src >= kMinVar) {
+          const float covar_src_ref = sum_ref_src - sum_ref * sum_src;
+          const float var_ref_src = sqrt(var_ref * var_src);
+          center_cost = max(0.0f, min(cost_max, 1.0f - covar_src_ref / var_ref_src));
+        }
       }
     }
-    if constexpr (UseApd) {
+    if constexpr (ApdTaps == 25) {
       if (apd_valid > 0) {
-        return params.apd_center_weight * center_cost +
-               (1.f - params.apd_center_weight) * apd_cost;
+        return params.apd_center_weight * center_cost + (1.f - params.apd_center_weight) * apd_cost;
       }
+    } else if constexpr (compact) {
+      // Calls can be divergent (invalid warps, subset of selected views, border tiles).
+      // Vote only among callers. Empty warps skip all per-anchor addressing and sampling.
+      const int apd_cnt = __ldg(params.apd_anchors + index).x;
+      const bool skip = apd_cnt == 0 || var_ref >= params.ext_low_tex_var ||
+                        center_cost <= params.apd_trigger_cost;
+      if (__all_sync(__activemask(), skip)) return center_cost;
+      if (skip) return center_cost;
+      const size_t stride = size_t(ref_camera.width) * ref_camera.height;
+      apd_cost = ApdAnchorNccCost<ApdTaps>(ref_image, src_image, src_camera, H, p,
+                                           params.apd_anchors + index + stride, apd_cnt, stride,
+                                           apd_valid);
+      if (!apd_valid) return center_cost;
+      if (var_ref < 1e-5f) return apd_cost;
+      const float texture = __saturatef(var_ref / params.ext_low_tex_var);
+      // Scale only the excess over the trigger. For a fixed anchor cost this keeps
+      // the blend monotone in the center cost and continuous at both thresholds.
+      const float mismatch = (center_cost - params.apd_trigger_cost) / center_cost;
+      const float weight = (1.f - params.apd_center_weight) *
+                           (1.f - texture * texture * (3.f - 2.f * texture)) * mismatch;
+      return center_cost + weight * (apd_cost - center_cost);
     }
     return center_cost;
   }
 }
 
-template <int Capacity>
+template <int Capacity, bool Masked = false>
 __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const Lens* cameras,
                                        const int2 p, const float4 plane_hypothesis,
                                        unsigned int* selected_views,
@@ -315,8 +271,10 @@ __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const 
   int num_valid_views = 0;
 
   for (int i = 1; i < params.num_images; ++i) {
-    float c = BilateralNccCost(images[0], cameras[0], images[i], cameras[i], i, p, plane_hypothesis,
-                               params);
+    // Compact APD must compare the initial and updated planes on the same masked
+    // reference taps. Otherwise the hierarchy can keep a spurious low initial cost.
+    float c = BilateralNccCost<false, Masked>(images[0], cameras[0], images[i], cameras[i], i, p,
+                                              plane_hypothesis, params);
     cost_vector[i - 1] = c;
     cost_vector_copy[i - 1] = c;
     cost_count++;
@@ -346,12 +304,12 @@ __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const 
   }
 }
 
-template <bool CachedGray, bool UseExtPrior = false, bool UseApd = false>
+template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0>
 __device__ void ComputeSourceCosts(const cudaTextureObject_t* images, const Lens* cameras,
                                    const int2 p, const float4 plane_hypothesis, float* cost_vector,
                                    const PatchMatchParams params, const ReferenceTile& tile) {
   for (int i = 1; i < params.num_images; ++i) {
-    cost_vector[i - 1] = BilateralNccCost<CachedGray, UseExtPrior, UseApd>(
+    cost_vector[i - 1] = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps>(
         images[0], cameras[0], images[i], cameras[i], i, p, plane_hypothesis, params, tile);
   }
 }

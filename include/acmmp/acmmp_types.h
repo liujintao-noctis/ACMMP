@@ -112,6 +112,11 @@ struct Options {
   float apd_strong_var = 45.f;
   float apd_center_weight = 0.25f;
   float apd_plane_rel = 0.04f;
+  // 25 preserves the original APD path. 9 and 13 enable verified, soft-gated anchors.
+  int apd_taps = 25;
+  float apd_trigger_cost = 0.18f;       // Minimum center NCC cost for compact APD.
+  float apd_min_conf = 0.35f;           // Minimum prior confidence of a donor.
+  bool external_prior_diffuse = false;  // Edge-locked plane proposals after the photo pass.
 };
 
 struct ViewStatistics {

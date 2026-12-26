@@ -1,3 +1,5 @@
+#include <type_traits>
+
 #include "cuda/resources.cuh"
 #include "patchmatch/patch_match_kernels.cuh"
 #include "patchmatch/patch_match_launch.cuh"
@@ -6,10 +8,25 @@ namespace acmmp::detail {
 namespace {
 constexpr CudaTile kFullTile{16, 16};
 
-template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, bool UseApd = false>
+// Specialize the inner loops once per launch, including the legacy and no-APD paths.
+template <class F>
+decltype(auto) DispatchApd(int taps, F launch) {
+  switch (taps) {
+    case 9:
+      return launch(std::integral_constant<int, 9>{});
+    case 13:
+      return launch(std::integral_constant<int, 13>{});
+    case 25:
+      return launch(std::integral_constant<int, 25>{});
+    default:
+      return launch(std::integral_constant<int, 0>{});
+  }
+}
+
+template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
 bool CanLaunchUpdate(const Device& device, int width, int height, CudaTile tile,
                      size_t shared_bytes = 0) {
-  const auto kernel = UpdatePlanes<Capacity, CachedGray, UseExtPrior, UseApd>;
+  const auto kernel = UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps>;
   cudaFuncAttributes attributes{};
   CUDA_TRY(cudaFuncGetAttributes(&attributes, kernel));
   if (tile.Threads() > attributes.maxThreadsPerBlock ||
@@ -48,13 +65,17 @@ UpdateLaunch PlanPatchMatchLaunch(const Device& device, const Options& options, 
       preferred.shared_gray.value_or(device.major == 6 && device.minor == 1);
   if (use_shared_gray && tile.width % 2 == 0 && min_sources <= 8 &&
       options.patch_size == kSharedPatchSize && options.radius_increment == kSharedPatchIncrement) {
-    const size_t bytes =
-        options.use_external_prior ? ReferenceTileExtBytes(tile) : ReferenceTileBytes(tile);
+    const int taps = options.external_prior_apd ? options.apd_taps : 0;
+    const size_t weight_bytes = taps == 9 || taps == 13 ? ReferenceWeightBytes(tile) : 0;
+    const size_t bytes = options.use_external_prior ? ReferenceTileExtBytes(tile) + weight_bytes
+                                                    : ReferenceTileBytes(tile);
     const bool ok = options.use_external_prior
-                        ? (options.external_prior_apd
-                               ? CanLaunchUpdate<8, true, true, true>(device, width, height, tile, bytes)
-                               : CanLaunchUpdate<8, true, true, false>(device, width, height, tile, bytes))
-                        : CanLaunchUpdate<8, true, false, false>(device, width, height, tile, bytes);
+                        ? DispatchApd(taps,
+                                      [&](auto t) {
+                                        return CanLaunchUpdate<8, true, true, decltype(t)::value>(
+                                            device, width, height, tile, bytes);
+                                      })
+                        : CanLaunchUpdate<8, true>(device, width, height, tile, bytes);
     if (ok) result.reference_shared_bytes = bytes;
   }
   return result;
@@ -70,8 +91,12 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
   dim3 filter_grid(grid.x, kFullTile.GridHeight(ref.height, 2));
   dim3 update_block(update.block.width, update.block.height);
   dim3 update_grid(update.block.GridWidth(ref.width), update.block.GridHeight(ref.height, 2));
+  const bool guided = params.apd_taps == 9 || params.apd_taps == 13 || params.ext_diffuse;
   if (upsample) {
-    UpsampleDepthAndNormals<<<grid, block, 0, s>>>(d, b, job.prev_w, job.prev_h);
+    if (guided && params.has_initial_cost)
+      UpsampleDepthAndNormals<true><<<grid, block, 0, s>>>(d, b, job.prev_w, job.prev_h);
+    else
+      UpsampleDepthAndNormals<false><<<grid, block, 0, s>>>(d, b, job.prev_w, job.prev_h);
     CUDA_TRY(cudaGetLastError());
   }
   CUDA_TRY(cudaEventRecord(upsampled, s));
@@ -79,66 +104,80 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
   CUDA_TRY(cudaGetLastError());
   ComputeReferencePatchStats<<<grid, block, 0, s>>>(d, params);
   CUDA_TRY(cudaGetLastError());
-  if (params.use_ext_prior && params.ext_apd && b.apd_anchors) {
-    BuildApdAnchors<<<grid, block, 0, s>>>(d, b, params);
+  if (params.apd_taps && b.apd_anchors) {
+    if (params.apd_taps == 25) {
+      BuildApdAnchors<false><<<grid, block, 0, s>>>(d, b, params);
+    } else {
+      if (params.apd_taps == 9)
+        MarkApdInteriors<9><<<grid, block, 0, s>>>(d, b, params);
+      else
+        MarkApdInteriors<13><<<grid, block, 0, s>>>(d, b, params);
+      CUDA_TRY(cudaGetLastError());
+      BuildApdAnchors<true><<<grid, block, 0, s>>>(d, b, params);
+    }
     CUDA_TRY(cudaGetLastError());
   }
-  if (params.num_images <= 9)
-    InitializePlanes<8><<<grid, block, 0, s>>>(d, b, params, job.initial != nullptr);
+  auto initialize = [&](auto mask) {
+    constexpr bool masked = decltype(mask)::value;
+    if (params.num_images <= 9)
+      InitializePlanes<8, masked><<<grid, block, 0, s>>>(d, b, params, job.initial != nullptr);
+    else
+      InitializePlanes<32, masked><<<grid, block, 0, s>>>(d, b, params, job.initial != nullptr);
+  };
+  if (guided)
+    initialize(std::true_type{});
   else
-    InitializePlanes<32><<<grid, block, 0, s>>>(d, b, params, job.initial != nullptr);
+    initialize(std::false_type{});
   CUDA_TRY(cudaGetLastError());
+  auto snapshot = [&] {
+    CUDA_TRY(
+        cudaMemcpyAsync(b.snapshot, b.planes, n * sizeof(float4), cudaMemcpyDeviceToDevice, s));
+    CUDA_TRY(
+        cudaMemcpyAsync(b.snapshot_cost, b.cost, n * sizeof(float), cudaMemcpyDeviceToDevice, s));
+  };
   for (int it = 0; it < iterations; ++it) {
     for (int color = 0; color < 2; ++color) {
       // Near hypotheses can read same-color offsets. Freeze both fields for this half-step.
-      CUDA_TRY(
-          cudaMemcpyAsync(b.snapshot, b.planes, n * sizeof(float4), cudaMemcpyDeviceToDevice, s));
-      CUDA_TRY(
-          cudaMemcpyAsync(b.snapshot_cost, b.cost, n * sizeof(float), cudaMemcpyDeviceToDevice, s));
-      if (params.use_ext_prior) {
-        if (params.ext_apd) {
-          if (params.num_images <= 9 && update.reference_shared_bytes)
-            UpdatePlanes<8, true, true, true>
-                <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
-                                                                                   color);
-          else if (params.num_images <= 9)
-            UpdatePlanes<8, false, true, true><<<update_grid, update_block, 0, s>>>(d, b, params, it,
-                                                                                    color);
-          else
-            UpdatePlanes<32, false, true, true><<<update_grid, update_block, 0, s>>>(d, b, params,
-                                                                                     it, color);
-        } else if (params.num_images <= 9 && update.reference_shared_bytes) {
-          UpdatePlanes<8, true, true, false>
+      snapshot();
+      auto launch = [&](auto ext, auto taps) {
+        constexpr bool prior = decltype(ext)::value;
+        constexpr int pattern = decltype(taps)::value;
+        if (params.num_images <= 9 && update.reference_shared_bytes)
+          UpdatePlanes<8, true, prior, pattern>
               <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
-                                                                                 color);
-        } else if (params.num_images <= 9) {
-          UpdatePlanes<8, false, true, false><<<update_grid, update_block, 0, s>>>(d, b, params, it,
-                                                                                   color);
-        } else {
-          UpdatePlanes<32, false, true, false><<<update_grid, update_block, 0, s>>>(d, b, params,
-                                                                                    it, color);
-        }
-      } else if (params.num_images <= 9 && update.reference_shared_bytes)
-        UpdatePlanes<8, true, false, false>
-            <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
-                                                                               color);
-      else if (params.num_images <= 9)
-        UpdatePlanes<8, false, false, false><<<update_grid, update_block, 0, s>>>(d, b, params, it,
-                                                                                  color);
+                                                                                color);
+        else if (params.num_images <= 9)
+          UpdatePlanes<8, false, prior, pattern>
+              <<<update_grid, update_block, 0, s>>>(d, b, params, it, color);
+        else
+          UpdatePlanes<32, false, prior, pattern>
+              <<<update_grid, update_block, 0, s>>>(d, b, params, it, color);
+      };
+      if (params.use_ext_prior)
+        DispatchApd(params.apd_taps, [&](auto taps) { launch(std::true_type{}, taps); });
       else
-        UpdatePlanes<32, false, false, false><<<update_grid, update_block, 0, s>>>(d, b, params, it,
-                                                                                   color);
+        launch(std::false_type{}, std::integral_constant<int, 0>{});
       CUDA_TRY(cudaGetLastError());
     }
   }
+  // Retain the converged camera-frame planes. Commit diffusion after the median
+  // filter so it cannot overwrite an accepted extrapolation or spread it across an edge.
+  const bool diffuse = job.pass == Pass::Photo && params.ext_diffuse;
+  if (diffuse) snapshot();
   ConvertPlanesToDepthAndWorldNormals<<<grid, block, 0, s>>>(d->cameras, b.planes, params);
   CUDA_TRY(cudaGetLastError());
   for (int color = 0; color < 2; ++color) {
     FilterDepth<<<filter_grid, block, 0, s>>>(d, b, color);
     CUDA_TRY(cudaGetLastError());
   }
-  if (reject_unsupported) {
-    RejectUnsupported<<<(n + 255) / 256, 256, 0, s>>>(d, b, params, n);
+  if (diffuse) {
+    DispatchApd(params.apd_taps, [&](auto taps) {
+      DiffuseWeakTexPlanes<decltype(taps)::value><<<grid, block, 0, s>>>(d, b, params);
+    });
+    CUDA_TRY(cudaGetLastError());
+  }
+  if (reject_unsupported || params.ext_diffuse) {
+    RejectUnsupported<<<(n + 255) / 256, 256, 0, s>>>(d, b, params, n, reject_unsupported);
     CUDA_TRY(cudaGetLastError());
   }
 }
