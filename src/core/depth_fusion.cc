@@ -2,10 +2,16 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <queue>
+#include <string>
 #include <type_traits>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "core/reconstruction_internal.h"
 namespace acmmp::detail {
@@ -811,6 +817,29 @@ class SurfaceGrid {
   }
 };
 
+std::FILE* OpenFusionScratchFile(const std::string& scratch_dir) {
+#ifndef _WIN32
+  namespace fs = std::filesystem;
+  std::vector<fs::path> dirs;
+  if (const char* env = std::getenv("TMPDIR"); env && *env) dirs.emplace_back(env);
+  if (!scratch_dir.empty()) dirs.emplace_back(scratch_dir);
+  for (const auto& dir : dirs) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) continue;
+    std::string tmpl = (dir / "acmmp_fusion_XXXXXX").string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    int fd = ::mkstemp(buf.data());
+    if (fd >= 0) {
+      ::unlink(buf.data());
+      if (std::FILE* f = ::fdopen(fd, "w+b")) return f;
+      ::close(fd);
+    }
+  }
+#endif
+  return std::tmpfile();
+}
+
 // The same sorted runs can live in RAM or in one anonymous file. Keep a
 // small window per run during the final k-way merge.
 struct CandidateRun {
@@ -1016,8 +1045,8 @@ void FuseIndependent(const std::vector<Frame>& frames, const std::vector<Maps>& 
   const bool partition = cell > 0. && pixels > 2 * kTile && available > 4 * kOverhead;
   const bool spill = partition ? pixels > (available - kOverhead) / kLocalBytes
                                : pixels * sizeof(Candidate) > available / 2;
-  std::unique_ptr<std::FILE, decltype(&std::fclose)> file(spill ? std::tmpfile() : nullptr,
-                                                          &std::fclose);
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+      spill ? OpenFusionScratchFile(o.scratch_directory) : nullptr, &std::fclose);
   if (spill && !file) throw Status{Error::kIo, "cannot open fusion scratch file", "fusion"};
   // Reuse a bounded working set for external sorting, leaving headroom
   // for allocation granularity, run descriptors and the sort/merge buffers.
