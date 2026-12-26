@@ -8,6 +8,7 @@
 #include "core/reconstruction_internal.h"
 #include "io/scene_io.h"
 #include "patchmatch/apd_config.h"
+#include "patchmatch/depth_filter.cuh"
 namespace acmmp {
 using namespace detail;
 namespace {
@@ -222,6 +223,7 @@ TEST(Api, CompactApdDefaultsAndBounds) {
   EXPECT_FALSE(o.external_prior_apd);
   EXPECT_FALSE(o.external_prior_diffuse);
   EXPECT_EQ(o.apd_taps, 25);
+  EXPECT_FALSE(ProtectConverged(o));
   EXPECT_FLOAT_EQ(o.apd_plane_rel, 0.04f);
   EXPECT_FLOAT_EQ(o.apd_trigger_cost, 0.18f);
   EXPECT_FLOAT_EQ(o.apd_min_conf, 0.35f);
@@ -272,6 +274,7 @@ TEST(Config, ReconstructionApdYaml) {
   const auto legacy = load("  apd_num_anchors: 6");
   EXPECT_EQ(legacy.apd_taps, 25);
   EXPECT_FALSE(legacy.external_prior_diffuse);
+  EXPECT_FALSE(ProtectConverged(legacy));
   const auto compact = load(
       "  apd_taps: 13\n  apd_min_conf: 0.42\n  apd_trigger_cost: 0.21\n"
       "  apd_plane_rel: 0.025\n  external_prior_diffuse: true");
@@ -280,10 +283,174 @@ TEST(Config, ReconstructionApdYaml) {
   EXPECT_FLOAT_EQ(compact.apd_trigger_cost, 0.21f);
   EXPECT_FLOAT_EQ(compact.apd_plane_rel, 0.025f);
   EXPECT_TRUE(compact.external_prior_diffuse);
+  EXPECT_TRUE(ProtectConverged(compact));
+  EXPECT_FALSE(ProtectConverged(load("  apd_taps: 9\n  external_prior_protect_converged: 0")));
+  auto explicit_on = load("  apd_taps: 25\n  external_prior_protect_converged: true");
+  EXPECT_TRUE(ProtectConverged(explicit_on));
+  io::SetPriorProtection(explicit_on, false);
+  explicit_on.apd_taps = 13;
+  EXPECT_FALSE(ProtectConverged(explicit_on));
+  EXPECT_THROW(load("  external_prior_protect_converged: 2"), std::invalid_argument);
   EXPECT_THROW(load("  apd_taps: 9.5"), std::invalid_argument);
   EXPECT_THROW(load("  apd_trigger_cost: bad"), std::invalid_argument);
   EXPECT_THROW(load("  external_prior_diffuse: 2"), std::invalid_argument);
   std::filesystem::remove(path);
+}
+
+TEST(PatchMatch, ProtectsInheritedPlanesAndAllowsSmallMatchedGains) {
+  Options o;
+  o.external_prior_apd = true;
+  for (int taps : {9, 13, 25}) {
+    o.apd_taps = taps;
+    EXPECT_EQ(ProtectConverged(o), taps != 25);
+  }
+  const float total = .01f + .2f * .7f;
+  for (float cost : {.12f, total, .199f, .2f, .4f, 2.f}) {
+    EXPECT_FALSE(PreferExternalSeed(false, true, true, cost, .12f));
+    EXPECT_TRUE(PreferExternalSeed(true, true, true, cost, .12f));
+    EXPECT_EQ(PreferExternalSeed(false, false, true, cost, .12f), cost > .12f);
+    EXPECT_FALSE(PreferExternalSeed(false, false, false, cost, .12f));
+  }
+  EXPECT_TRUE(ImprovesDataCost(.08f, .10f));
+  EXPECT_TRUE(ImprovesDataCost(.02f, .10f));
+  EXPECT_FALSE(ImprovesDataCost(.099999f, .10f));
+  EXPECT_FALSE(ImprovesDataCost(.11f, .10f));
+}
+
+TEST(PatchMatch, HistoryIsIndependentOfApdAndDiffusion) {
+  Job job{};
+  float sample = 1.f;
+  job.cost = &sample;
+  EXPECT_FALSE(job.HasInitialCost(true));
+  job.initial = &sample;
+  EXPECT_TRUE(job.HasInitialCost(true));
+  EXPECT_FALSE(job.HasInitialCost(false));
+  Prior prior;
+  job.prior = &prior;
+  EXPECT_TRUE(job.HasInitialCost(false));
+  job.cost = nullptr;
+  EXPECT_FALSE(job.HasInitialCost(true));
+}
+
+TEST(Prior, LevelCacheRespectsBudgetAndKeepsViewAndScaleSeparate) {
+  const auto camera = Synthetic().views[0].camera;
+  const auto lens = ToLens(ScaleCamera(camera, 13));
+  const auto small = ToLens(ScaleCamera(camera, 7));
+  const size_t n = lens.width * lens.height, m = small.width * small.height;
+  const size_t bytes = LevelPriorCache::PackedBytes(n), slots = 3 * sizeof(PackedExternalPrior);
+  std::vector<float> z(camera.width * camera.height, 1.f), other(z.size(), 2.f);
+  PriorView a{z.data(), nullptr, nullptr, nullptr, camera.width, camera.height}, b = a;
+  b.depth = other.data();
+  Options o;
+  EXPECT_THROW(LevelPriorCache(3, n, 3 * n, bytes - 1), Status);
+  LevelPriorCache scratch(3, n, 3 * n, bytes);
+  EXPECT_FLOAT_EQ(scratch.Get(0, a, lens, o).meta[2], 1.f);
+  EXPECT_FLOAT_EQ(scratch.Get(1, b, lens, o).meta[2], 2.f);
+  EXPECT_EQ(scratch.Bytes(), bytes);
+  LevelPriorCache bounded(3, n, 3 * n, slots + 2 * bytes);
+  const auto& first = bounded.Get(0, a, lens, o);
+  const auto& second = bounded.Get(1, b, lens, o);
+  EXPECT_NE(&first, &second);
+  EXPECT_EQ(&bounded.Get(2, a, lens, o), &second);
+  EXPECT_EQ(&bounded.Get(0, a, lens, o), &first);
+  EXPECT_EQ(bounded.Bytes(), slots + 2 * bytes);
+  LevelPriorCache full(3, n, 2 * n + m, slots + LevelPriorCache::PackedBytes(2 * n + m));
+  const auto& at_scale = full.Get(0, a, small, o);
+  EXPECT_EQ(at_scale.planes.size(), 4 * m);
+  EXPECT_EQ(first.planes.size(), 4 * n);
+  EXPECT_NE(&full.Get(1, b, lens, o), &full.Get(2, a, lens, o));
+  EXPECT_EQ(full.Bytes(), slots + LevelPriorCache::PackedBytes(2 * n + m));
+  EXPECT_FLOAT_EQ(full.Get(1, b, lens, o).meta[2], 2.f);
+}
+
+TEST(PatchMatch, MedianUsesOnlyOppositeColorAndInBounds) {
+  constexpr int w = 13, h = 11;
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      std::array<bool, w * h> seen{};
+      for (int tap = 0; tap < kMedianTaps - 1; ++tap) {
+        const int i = MedianNeighbor(tap, x, y, w, h);
+        if (i == -1) continue;
+        ASSERT_GE(i, 0);
+        ASSERT_LT(i, w * h);
+        EXPECT_NE((i / w + i % w) % 2, (x + y) % 2);
+        EXPECT_FALSE(seen[i]);
+        seen[i] = true;
+      }
+      if (x == 6 && y == 5) {
+        EXPECT_EQ(std::count(seen.begin(), seen.end(), true), 20);
+      }
+    }
+}
+
+TEST(PatchMatch, MedianCannotJumpOverPriorEdges) {
+  constexpr int w = 13, i = 6 * w + 6;
+  struct Meta {
+    float y, z;
+  };
+  std::vector<Meta> meta(w * w, {0, 2});
+  for (int tap = 0; tap < kMedianTaps - 1; ++tap) {
+    const int j = MedianNeighbor(tap, 6, 6, w, w);
+    ASSERT_GE(j, 0);
+    auto crosses = [&] { return MedianCrossesEdge(meta.data(), i, j, w, tap, .08f); };
+    EXPECT_FALSE(crosses());
+    meta[j].z = 3.f;
+    EXPECT_TRUE(crosses());
+    meta[j].z = 2.f;
+    const int dx = j % w - 6, dy = j / w - 6;
+    const int step = std::abs(dx) > std::abs(dy) ? (dx > 0 ? 1 : -1) : (dy > 0 ? w : -w);
+    meta[i + step].y = 1.f;
+    EXPECT_TRUE(crosses());
+    meta[i + step].y = 0.f;
+  }
+}
+
+TEST(PatchMatch, MedianProjectsActualPlaneAndTransfersEvidence) {
+  struct Plane {
+    float x, y, z, w;
+  };
+  constexpr int w = 13, center = 6 * w + 6, donor = center - 1;
+  Lens c{};
+  c.width = c.height = w;
+  c.depth_min = .1f;
+  c.depth_max = 5.f;
+  std::vector<Plane> planes(w * w, {0, 0, -1, 2}), meta(w * w);
+  std::vector<float> z(w * w, 4.f), cost(w * w, .1f);
+  std::vector<unsigned> support(w * w, 7u);
+  z[center] = 2.f;
+  // Three nearby depths and the center form an even population. Reject the
+  // far background, choose 2.02 (not an average) and intersect its tilted plane.
+  z[donor] = 2.02f;
+  z[center + 1] = 2.025f;
+  z[center + w] = 2.03f;
+  planes[donor] = {.25f, 0, -1, z[donor] * 1.0025f};
+  cost[donor] = .16f;
+  support[donor] = 3u;
+  auto apply = [&] {
+    float scratch[kMedianTaps * 2]{};
+    MedianFilterPlane<2>(c, 6, 6, planes.data(), z.data(), cost.data(), support.data(), meta.data(),
+                         .08f, scratch + 1, [](Plane p) { return -p.w / p.z; });
+  };
+  meta[center].y = 1.f;
+  apply();
+  EXPECT_FLOAT_EQ(z[center], 2.f);
+  meta[center].y = 0.f;
+  support[center] = 0;
+  apply();
+  EXPECT_FLOAT_EQ(z[center], 2.f);
+  EXPECT_EQ(support[center], 0u);
+  support[center] = 7;
+  const float d = planes[donor].w;
+  planes[donor].w = 4.f;  // Grazing transfer beyond the surface band.
+  apply();
+  EXPECT_FLOAT_EQ(z[center], 2.f);
+  planes[donor].w = d;
+  apply();
+  EXPECT_FLOAT_EQ(z[center], d);
+  EXPECT_FLOAT_EQ(planes[center].x, planes[donor].x);
+  EXPECT_FLOAT_EQ(planes[center].w, d);
+  EXPECT_EQ(support[center], 3u);
+  EXPECT_NEAR(cost[center], .16f + (d - 2.f) / 2.f, 1e-6f);
 }
 
 TEST(Api, Errors) {
@@ -304,6 +471,83 @@ Options GpuTestOptions() {
   Options o;
   o.host_memory_budget_mb = 6144;
   return o;
+}
+
+TEST(Gpu, GeometryDoesNotReseedConvergedEdgePlanes) {
+  // Coincident cameras make the warp independent of plane parameters. With
+  // no genuine improvement, a high NCC cost must not trigger another jitter.
+  auto scene = Synthetic();
+  constexpr int w = 127, h = 97;
+  std::vector<float> z(w * h, 2.f);
+  std::vector<uint8_t> edge(w * h, 1);
+  std::vector<std::vector<uint8_t>> images(scene.views.size(), std::vector<uint8_t>(w * h));
+  for (size_t k = 0; k < scene.views.size(); ++k) {
+    auto& view = scene.views[k];
+    view.camera.T_cw[3] = 0.;
+    // Keep the zero image boundary exactly representable through backprojection.
+    // Otherwise different rounding at x/y=0 can legitimately improve visibility.
+    view.camera.intrinsic = {128, 0, 0, 0, 128, 0, 0, 0, 1};
+    view.prior = {z.data(), nullptr, nullptr, edge.data(), w, h};
+    for (int i = 0; i < w * h; ++i) {
+      unsigned hash = unsigned(i + 311 * k);
+      hash = (hash ^ (hash >> 7)) * 2654435761u;
+      images[k][i] = uint8_t(96 + ((hash >> 16) % 64));
+    }
+    view.image = {images[k].data(), w, h, w, PixelFormat::kGray8};
+  }
+  auto o = GpuTestOptions();
+  o.use_external_prior = o.external_prior_apd = true;
+  o.apd_taps = 9;
+  o.external_prior_cost_thresh = .12f;
+  o.patchmatch_iterations = 1;
+  o.geometric_iterations = 0;
+  Reconstructor engine;
+  Result photo, geometry;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, photo)));
+  o.geometric_iterations = 2;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, geometry)));
+  int checked = 0;
+  const auto& a = photo.maps.front();
+  const auto& b = geometry.maps.front();
+  for (int i = 0; i < w * h; ++i) {
+    if (!(a.depth[i] > 0.f && a.cost[i] > o.external_prior_cost_thresh)) continue;
+    ASSERT_NEAR(a.depth[i], b.depth[i], 1e-4f);
+    for (int k = 0; k < 3; ++k) ASSERT_NEAR(a.normal[3 * i + k], b.normal[3 * i + k], 1e-5f);
+    ++checked;
+  }
+  EXPECT_GT(checked, w * h / 2);
+}
+
+TEST(Gpu, NonCompactPriorUsesOwnHistoryAcrossStreamsAndScales) {
+  auto scene = Synthetic();
+  std::vector<float> z(127 * 97, 2.f);
+  for (auto& view : scene.views) view.prior = {z.data(), nullptr, nullptr, nullptr, 127, 97};
+  for (bool apd : {false, true}) {
+    auto o = GpuTestOptions();
+    o.use_external_prior = true;
+    o.min_scale_size = 80;
+    o.patchmatch_iterations = 1;
+    o.external_prior_cost_thresh = .12f;
+    o.external_prior_apd = apd;
+    Reconstructor engine;
+    Result one, many;
+    o.gpu_streams = 1;
+    ASSERT_TRUE(bool(engine.Initialize(o)));
+    ASSERT_TRUE(bool(engine.Reconstruct(scene, one)));
+    io::SetPriorProtection(o, false);
+    o.gpu_streams = 4;
+    ASSERT_TRUE(bool(engine.Initialize(o)));
+    ASSERT_TRUE(bool(engine.Reconstruct(scene, many)));
+    ASSERT_EQ(one.statistics.levels.size(), 2u);
+    ASSERT_EQ(one.maps.size(), many.maps.size());
+    for (size_t i = 0; i < one.maps.size(); ++i) {
+      EXPECT_EQ(one.maps[i].depth, many.maps[i].depth);
+      EXPECT_EQ(one.maps[i].normal, many.maps[i].normal);
+      EXPECT_EQ(one.maps[i].cost, many.maps[i].cost);
+    }
+  }
 }
 
 TEST(Gpu, ApdWithoutPriorPreservesDefaultMaps) {

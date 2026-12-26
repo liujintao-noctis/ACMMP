@@ -140,6 +140,11 @@ struct Options {
     // Camera-space normals, confidence and edges are required for completion.
     std::vector<PriorView> priors;
   } fusion;
+
+  // Protect converged planes by default for compact APD. Set the second flag as
+  // well to opt into the same policy with legacy 25-tap APD or without APD.
+  bool ext_protect_converged = true;
+  bool ext_protect_legacy = false;
 };
 
 struct ViewStatistics {

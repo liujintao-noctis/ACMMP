@@ -10,6 +10,44 @@
 #include "io/diagnostics.h"
 
 namespace acmmp::detail {
+LevelPriorCache::LevelPriorCache(size_t views, size_t max_pixels, size_t total_pixels,
+                                 size_t available) {
+  if (!max_pixels) return;
+  const size_t scratch = PackedBytes(max_pixels);
+  if (scratch > available)
+    throw Status{Error::kResource, "host budget insufficient for one external prior", "prepare"};
+  const size_t metadata = views * sizeof(PackedExternalPrior);
+  if (views && metadata <= available - scratch) {
+    entries_.resize(views);
+    bytes_ = metadata;
+  }
+  // Reserve one reusable pack buffer unless every view fits. Never evict on a
+  // sequential scan: a bounded prefix can still hit on every geometry round.
+  if (entries_.empty() || PackedBytes(total_pixels) > available - bytes_) {
+    scratch_.planes.reserve(4 * max_pixels);
+    scratch_.meta.reserve(4 * max_pixels);
+    bytes_ += scratch;
+  }
+  remaining_ = available - bytes_;
+}
+
+const PackedExternalPrior& LevelPriorCache::Get(size_t index, const PriorView& prior,
+                                                const Lens& lens, const Options& o) {
+  auto* pack = &scratch_;
+  if (!entries_.empty()) {
+    auto& cached = entries_[index];
+    if (!cached.planes.empty()) return cached;
+    const size_t size = PackedBytes(size_t(lens.width) * lens.height);
+    if (size <= remaining_) {
+      remaining_ -= size;
+      bytes_ += size;
+      pack = &cached;
+    }
+  }
+  PackExternalPrior(prior, lens, o, pack->planes, pack->meta);
+  return *pack;
+}
+
 namespace {
 int AvailableThreads() {
   cpu_set_t set;
@@ -192,19 +230,34 @@ struct PendingTasks : std::vector<Pending<Result>> {
 struct Active {
   int index = -1;
   Pass pass = Pass::Photo;
+  int last_reference = -1;
 };
 
 void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, ThreadPool& pool,
-                    Backend& gpu, const std::vector<Frame>& frames, const Neighbors& refs,
-                    int level, int round, bool final_level, const DepthMapStore* input,
-                    DepthMapStore& output, const std::atomic<bool>& cancel) {
+                    Backend& gpu, LevelPriorCache& priors, const std::vector<Frame>& frames,
+                    const Neighbors& refs, std::vector<Active>& active, int level, int round,
+                    bool final_level, const DepthMapStore* input, DepthMapStore& output,
+                    const std::atomic<bool>& cancel) {
   // For every neighbor with an earlier input position, consume the new generation.
   // The other edges keep reading the immutable previous generation, even on late dispatch.
   PassDependencies graph(refs, round > 1);
   std::deque<int> ready;
   for (int i = 0; i < int(refs.size()); ++i)
     if (!graph.pending[i]) ready.push_back(i);
-  std::vector<Active> active(stats.streams);
+  // Geometry 1 reads only the immutable photo generation. Match each slot's
+  // first job to its resident reference when possible, even with more views
+  // than streams. Later geometry rounds keep the ordered dependency graph.
+  if (round == 1 && o.use_external_prior) {
+    auto next = ready.begin();
+    for (const auto& slot : active) {
+      if (next == ready.end()) break;
+      if (slot.last_reference >= 0) {
+        auto hit = std::find(next, ready.end(), slot.last_reference);
+        if (hit != ready.end()) std::iter_swap(next, hit);
+      }
+      ++next;
+    }
+  }
   PendingTasks<std::pair<Prior, double>> pending;
   PendingTasks<void> validation;
   pending.reserve(stats.streams + stats.threads);
@@ -240,6 +293,7 @@ void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, Thr
           }
           progress = true;
           const bool has_ext = o.use_external_prior && scene.views[current].prior.depth != nullptr;
+          a.last_reference = has_ext ? current : -1;
           const bool run_delaunay =
               o.planar_prior && !(has_ext && o.external_prior_skip_delaunay);
           if (a.pass == Pass::Photo && run_delaunay) {
@@ -317,14 +371,11 @@ void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, Thr
         if (a.pass == Pass::Prior) job.prior = &prior;
         const bool has_ext = o.use_external_prior && scene.views[current].prior.depth != nullptr;
         job.run_delaunay = o.planar_prior && !(has_ext && o.external_prior_skip_delaunay);
-        std::vector<float> ext_planes, ext_meta;
         if (has_ext) {
-          PackExternalPrior(scene.views[current].prior, frames[current].lens, o, ext_planes,
-                            ext_meta);
-          job.ext_prior = ext_planes.data();
-          job.ext_meta = ext_meta.data();
+          job.external = &scene.views[current].prior;
+          job.prior_cache = &priors;
         }
-        gpu.Submit(slot, job);
+        gpu.Submit(slot, std::move(job));
         progress = true;
       }
       if (!progress && remaining) {
@@ -397,18 +448,39 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
     Cancelled(cancel);
     auto scale_start = Clock::now();
     int width = 0, height = 0;
-    size_t total = 0;
+    size_t total = 0, max_prior = 0, total_prior = 0;
     for (int i = 0; i < count; ++i) {
       auto& c = frames[i].camera;
       c = ScaleCamera(scene.views[i].camera, pyramids[i].EdgeAt(level));
       width = std::max(width, int(c.width));
       height = std::max(height, int(c.height));
-      total += size_t(c.width) * c.height;
+      const size_t pixels = size_t(c.width) * c.height;
+      total += pixels;
+      if (o.use_external_prior && scene.views[i].prior.depth) {
+        max_prior = std::max(max_prior, pixels);
+        total_prior += pixels;
+      }
     }
     const size_t free = FreeDeviceMemory();
     const size_t bpp = device.bytes_per_pixel + (o.use_external_prior ? 2 * 16 : 0);
-    auto plan = PlanLevel(o, free, bpp, width, height, sources, count, total,
-                          max_input_pixels, cores, previous ? previous->resident_bytes : 0);
+    auto plan_level = [&](const Options& limits) {
+      return PlanLevel(limits, free, bpp, width, height, sources, count, total, max_input_pixels,
+                       cores, previous ? previous->resident_bytes : 0);
+    };
+    auto plan = plan_level(o);
+    constexpr size_t MiB = 1024 * 1024;
+    const size_t budget = size_t(o.host_memory_budget_mb) * MiB;
+    // PlanLevel covers pinned DMA staging, but not the pageable input to PackExternalPrior.
+    // Reduce concurrency only when the mandatory one-view scratch would exceed the budget.
+    const size_t scratch_bytes = LevelPriorCache::PackedBytes(max_prior);
+    if (scratch_bytes > budget - plan.host_bytes) {
+      const size_t reserve_mb = (scratch_bytes + MiB - 1) / MiB;
+      if (reserve_mb >= size_t(o.host_memory_budget_mb))
+        throw Status{Error::kResource, "host budget insufficient for external prior", "prepare"};
+      Options limits = o;
+      limits.host_memory_budget_mb -= int(reserve_mb);
+      plan = plan_level(limits);
+    }
     plan.update = update;
     if (!pool || stats.threads != plan.threads) {
       pool.reset();
@@ -424,18 +496,23 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
       BuildFrame(scene.views[i], frames[i], level + 1 == levels, o);
     });
     auto gpu = CreateBackend(o, stats, width, height, min_sources, sources + 1, device, plan);
+    const bool reuse =
+        o.geometric_iterations || (o.planar_prior && !o.external_prior_skip_delaunay);
+    LevelPriorCache priors(reuse ? count : 0, max_prior, total_prior, budget - plan.host_bytes);
+    std::vector<Active> active(plan.streams);
     stats.pyramid_ms += Ms(scale_start);
     for (int round = 0; round <= o.geometric_iterations; ++round) {
       auto out = std::make_unique<DepthMapStore>(frames, scratch, stats);
       gpu->ResetCache();
-      RunPyramidPass(scene, o, stats, *pool, *gpu, frames, refs, level, round, level + 1 == levels,
-                     previous.get(), *out, cancel);
+      RunPyramidPass(scene, o, stats, *pool, *gpu, priors, frames, refs, active, level, round,
+                     level + 1 == levels, previous.get(), *out, cancel);
       if (o.save_intermediate)
         for (int i = 0; i < count; ++i)
           DumpStage(o.diagnostics_directory, level, round, scene.views[i].view_id, frames[i].camera,
                     out->data[i].packed, out->data[i].cost);
       previous = std::move(out);
     }
+    stats.levels.back().host_bytes += priors.Bytes();
     stats.levels.back().wall_ms = Ms(scale_start);
   }
   start = Clock::now();

@@ -4,6 +4,11 @@
 #include "io/scene_io.h"
 
 namespace acmmp::io {
+inline void SetPriorProtection(Options& o, bool enabled) {
+  // An explicit setting also applies if the CLI changes the YAML tap count later.
+  o.ext_protect_converged = o.ext_protect_legacy = enabled;
+}
+
 // Keep the reconstruction-only extension separate from the shared replay reader.
 inline void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions& output) {
   LoadReconstructionConfig(path, o, output);
@@ -14,6 +19,11 @@ inline void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions
   ReadConfigValue(mvs, "apd_trigger_cost", o.apd_trigger_cost);
   ReadConfigValue(mvs, "apd_min_conf", o.apd_min_conf);
   ReadConfigValue(mvs, "external_prior_diffuse", o.external_prior_diffuse);
+  if (!mvs["external_prior_protect_converged"].empty()) {
+    bool enabled = false;
+    ReadConfigValue(mvs, "external_prior_protect_converged", enabled);
+    SetPriorProtection(o, enabled);
+  }
   const auto fus = file["fusion"];
   ReadConfigValue(fus, "min_view_cos", o.fusion.min_view_cos);
   ReadConfigValue(fus, "max_depth_grad_rel", o.fusion.max_depth_grad_rel);

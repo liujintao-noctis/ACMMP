@@ -17,8 +17,10 @@ int main(int argc, char** argv) {
                    "[--apd-taps 9|13|25] [--apd-trigger-cost F] [--apd-min-conf F] "
                    "[--apd-plane-rel F] [--apd-num-anchors N] [--apd-max-radius N] "
                    "[--apd-strong-var F] [--apd-center-weight F] [--ext-low-tex-var F] "
-                   "[--ext-cost-thresh F] [--ext-diffuse 0|1]\nACMMP DIR\n"
+                   "[--ext-cost-thresh F] [--ext-diffuse 0|1] [--ext-protect-converged 0|1]\n"
+                   "ACMMP DIR\n"
                    "Use 9 or 13 taps for soft-gated APD. 25 preserves legacy APD (default).\n"
+                   "Prior protection defaults on for 9/13-tap APD and off otherwise.\n"
                    "--max-size 0 preserves input resolution (default). Use 2..65535 to cap "
                    "the long edge. At most four pyramid levels.\n";
       return argc == 1 ? 1 : 0;
@@ -92,6 +94,8 @@ int main(int argc, char** argv) {
     real("--ext-cost-thresh", options.external_prior_cost_thresh);
     if (args.count("--ext-diffuse"))
       options.external_prior_diffuse = io::ParseFlag(get("--ext-diffuse"));
+    if (args.count("--ext-protect-converged"))
+      io::SetPriorProtection(options, io::ParseFlag(get("--ext-protect-converged")));
     if (!args.empty()) throw std::invalid_argument(args.begin()->first);
     options.scratch_directory = output;
     options.diagnostics_directory = output + "/intermediate";
