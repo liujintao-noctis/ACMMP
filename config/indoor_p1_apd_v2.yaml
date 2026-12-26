@@ -48,14 +48,14 @@ fusion:
   min_consistent_views: 2
   max_reprojection_error_px: 3.0
   max_relative_depth_error: 0.013
-  max_normal_angle_deg: 21.0
+  max_normal_angle_deg: 25.0
   min_free_space_violations: 2
   free_space_ratio: 0.04
   min_view_cos: 0.07
-  max_depth_grad_rel: 0.05
+  max_depth_grad_rel: 0.06
   edge_min_consistent_views: 3
-  edge_max_cost: 0.25
-  high_cost_thresh: 0.25
+  edge_max_cost: 0.60
+  high_cost_thresh: 0.0
   high_cost_min_views: 3
   max_free_space_violation_ratio: 0.30
   weak_tex_max_rel_depth_error: 0.018
