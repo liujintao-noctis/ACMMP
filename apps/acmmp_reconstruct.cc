@@ -105,6 +105,13 @@ int main(int argc, char** argv) {
             ? std::min(options.cpu_threads, int(std::max(1u, std::thread::hardware_concurrency())))
             : 4,
         priors_dir, options.max_image_size);
+    if (options.fusion.prior_completion && !priors_dir.empty()) {
+      options.fusion.priors.clear();
+      options.fusion.priors.reserve(data.scene.views.size());
+      for (const auto& v : data.scene.views) options.fusion.priors.push_back(v.prior);
+      status = engine.Initialize(options);
+      if (!status) throw std::invalid_argument(status.message);
+    }
     io::ReconstructionWriter files(output, flags);
     std::filesystem::copy_file(std::filesystem::path(input) / "pair.txt",
                                std::filesystem::path(output) / "input_pairs.txt");
