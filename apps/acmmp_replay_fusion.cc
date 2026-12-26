@@ -184,10 +184,10 @@ cv::Mat ReadCachedMap(const fs::path& path, const Camera& cam, uint32_t channels
 // confidence. Keep every edge intersecting a scaled pixel, as LoadScene does.
 cv::Mat ReadEdgeMask(const fs::path& path, const View& view) {
   auto mask = cv::imread(path.string(), cv::IMREAD_GRAYSCALE);
+  cv::Size size(int(view.camera.width), int(view.camera.height));
+  if (!mask.empty() && mask.size() == size) return mask;
   if (mask.empty() || mask.cols != int(view.image.width) || mask.rows != int(view.image.height))
     throw std::runtime_error("invalid prior edge map: " + path.string());
-  cv::Size size(int(view.camera.width), int(view.camera.height));
-  if (mask.size() == size) return mask;
   // Match the full prior loader's floor/ceil footprint exactly. Area
   // interpolation rounds away small overlaps for non-integral scale factors.
   auto footprints = [](int src, int dst) {

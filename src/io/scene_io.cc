@@ -19,13 +19,20 @@ std::string Id(uint32_t id) {
   s << std::setw(8) << std::setfill('0') << id;
   return s.str();
 }
-cv::Mat ReadPriorDmb(const fs::path& path, uint32_t w, uint32_t h, uint32_t channels) {
+cv::Mat ReadPriorDmb(const fs::path& path, uint32_t orig_w, uint32_t orig_h, uint32_t dst_w,
+                     uint32_t dst_h, uint32_t channels) {
   std::ifstream file(path, std::ios::binary);
   uint32_t header[4];
-  size_t bytes = size_t(w) * h * sizeof(float) * channels;
   if (!file.read(reinterpret_cast<char*>(header), sizeof header) || header[0] != 1 ||
-      header[1] != h || header[2] != w || header[3] != channels ||
-      fs::file_size(path) != sizeof header + bytes)
+      header[3] != channels)
+    throw std::runtime_error("invalid prior map header or length: " + path.string());
+  const bool match_orig = (header[2] == orig_w && header[1] == orig_h);
+  const bool match_dst = (header[2] == dst_w && header[1] == dst_h);
+  if (!match_orig && !match_dst)
+    throw std::runtime_error("invalid prior map header or length: " + path.string());
+  const uint32_t w = header[2], h = header[1];
+  const size_t bytes = size_t(w) * h * sizeof(float) * channels;
+  if (fs::file_size(path) != sizeof header + bytes)
     throw std::runtime_error("invalid prior map header or length: " + path.string());
   cv::Mat m(h, w, CV_MAKETYPE(CV_32F, channels));
   if (!file.read(reinterpret_cast<char*>(m.data), std::streamsize(bytes)))
@@ -151,30 +158,42 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
     if (load_priors) {
       auto depth_path = priors_dir / (name + "_depth.dmb");
       if (fs::is_regular_file(depth_path)) {
-        cv::Mat depth = ReadPriorDmb(depth_path, orig_w, orig_h, 1);
-        result.prior_depths[i] = shrink ? DownsamplePriorFloat(depth, c.width, c.height) : depth;
+        cv::Mat depth = ReadPriorDmb(depth_path, orig_w, orig_h, c.width, c.height, 1);
+        result.prior_depths[i] =
+            (uint32_t(depth.cols) != c.width || uint32_t(depth.rows) != c.height)
+                ? DownsamplePriorFloat(depth, c.width, c.height)
+                : depth;
         v.prior.depth = result.prior_depths[i].ptr<float>();
         v.prior.width = c.width;
         v.prior.height = c.height;
         auto normal_path = priors_dir / (name + "_normal.dmb");
         if (fs::is_regular_file(normal_path)) {
-          cv::Mat normal = ReadPriorDmb(normal_path, orig_w, orig_h, 3);
+          cv::Mat normal = ReadPriorDmb(normal_path, orig_w, orig_h, c.width, c.height, 3);
           result.prior_normals[i] =
-              shrink ? DownsamplePriorFloat(normal, c.width, c.height) : normal;
+              (uint32_t(normal.cols) != c.width || uint32_t(normal.rows) != c.height)
+                  ? DownsamplePriorFloat(normal, c.width, c.height)
+                  : normal;
           v.prior.normal = result.prior_normals[i].ptr<float>();
         }
         auto conf_path = priors_dir / (name + "_conf.dmb");
         if (fs::is_regular_file(conf_path)) {
-          cv::Mat conf = ReadPriorDmb(conf_path, orig_w, orig_h, 1);
-          result.prior_confs[i] = shrink ? DownsamplePriorFloat(conf, c.width, c.height) : conf;
+          cv::Mat conf = ReadPriorDmb(conf_path, orig_w, orig_h, c.width, c.height, 1);
+          result.prior_confs[i] =
+              (uint32_t(conf.cols) != c.width || uint32_t(conf.rows) != c.height)
+                  ? DownsamplePriorFloat(conf, c.width, c.height)
+                  : conf;
           v.prior.confidence = result.prior_confs[i].ptr<float>();
         }
         auto edge_path = priors_dir / (name + "_edge.png");
         if (fs::is_regular_file(edge_path)) {
           cv::Mat edge = cv::imread(edge_path.string(), cv::IMREAD_GRAYSCALE);
-          if (edge.empty() || uint32_t(edge.cols) != orig_w || uint32_t(edge.rows) != orig_h)
+          const bool edge_orig = (!edge.empty() && uint32_t(edge.cols) == orig_w &&
+                                  uint32_t(edge.rows) == orig_h);
+          const bool edge_dst = (!edge.empty() && uint32_t(edge.cols) == c.width &&
+                                 uint32_t(edge.rows) == c.height);
+          if (!edge_orig && !edge_dst)
             throw std::runtime_error("invalid prior edge map: " + edge_path.string());
-          result.prior_edges[i] = shrink ? DownsamplePriorEdge(edge, c.width, c.height) : edge;
+          result.prior_edges[i] = edge_dst ? edge : DownsamplePriorEdge(edge, c.width, c.height);
           v.prior.edge = result.prior_edges[i].ptr<uint8_t>();
         }
       }
