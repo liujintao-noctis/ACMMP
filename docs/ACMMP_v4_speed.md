@@ -31,7 +31,7 @@ install/bin/acmmp_reconstruct --input "$SCENE" --priors "$PRIORS" --output "$OUT
 | `final_patchmatch_iterations` | 0 | 0 沿用各层公共次数。正值指定最细层每轮的传播和精修次数，可能改变点云 |
 | `final_geometric_iterations` | -1 | -1 沿用各层公共次数。非负值指定最细层的几何轮数，0 只做光度匹配。可能改变点云 |
 | `cache_apd_references` | false | 对有几何轮的紧凑 APD，在显存预算内保留每层的先验、窗口统计与锚点，不缓存正在优化的平面 |
-| `compact_protected_apd_update` | false | 对开启收敛保护、使用共享内存的九点 APD，减少更新内核中重复展开的几何评分指令。仅用于至多八张源图的非 Delaunay 更新。`center_cross`、`adaptive_propagation`、`spherical_refinement` 任一开启时不生效 |
+| `compact_protected_apd_update` | false | 对开启收敛保护、使用共享内存的九点 APD，减少更新内核中重复展开的几何评分指令。仅用于至多八张源图的非 Delaunay 更新。v5 还支持 [SM61 上的十字采样与自适应传播组合](ACMMP_v5_speed.md) |
 
 最细层覆盖也适用于只有一层的场景。每层重建结束时释放参考缓存，先保留原有工作区、纹理槽和安全余量，再按输入顺序装入能容纳的参考视图。首轮完成后才允许跨流复用。没有缓存空间时仍可用原有流内工作区计算。
 
@@ -39,7 +39,7 @@ install/bin/acmmp_reconstruct --input "$SCENE" --priors "$PRIORS" --output "$OUT
 
 ## 极速版仅供快验
 
-`indoor_p1_apd_v4_turbo.yaml` 与正式版对齐 `center_cross: true` 和 `adaptive_propagation: true`，将最细层每轮的传播精修次数和几何轮数分别降到 1（`compact_protected_apd_update` 保持 `false`，因为扩展匹配开启时不生效）：
+`indoor_p1_apd_v4_turbo.yaml` 与正式版对齐 `center_cross: true` 和 `adaptive_propagation: true`，将最细层每轮的传播精修次数和几何轮数分别降到 1，`compact_protected_apd_update` 保持 `false`。
 
 - **与当前冻结配置对齐的新增 8 场**：总耗时从 `1198.42s` 降至 `674.75s`（**−43.70%，1.78×**），2 厘米综合分均值从 `83.244%` 降至 `82.391%`（**−0.853 个百分点**），7/8 场降幅超过 0.3 个百分点（最差为 ETH3D `terrains` 的 **−1.824 个百分点**，Replica 4 场降幅为 −0.300 ~ −0.630 个百分点）。
 - **早期 3 场对照**（关闭 `center_cross`/`adaptive_propagation` 且当时启用特化更新）：相对当时旧基线分别变化 +1.1427、−1.8063、−1.5324 个百分点，均超过双向 0.3 个百分点容差。
