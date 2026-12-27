@@ -92,7 +92,7 @@ __device__ int ExtendSector(int sector, int2 pt, int width, int height, int incu
 }
 
 template <int Capacity, bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0,
-          bool Extended = false>
+          bool Extended = false, bool CompactProtected = false>
 __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
                                    const cudaTextureObject_t* depths, const Lens* cameras,
                                    const float4* plane_hypotheses, const float* costs,
@@ -101,7 +101,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
                                    float4* prior_planes, unsigned int* plane_masks, const int2 p,
                                    const PatchMatchParams params, const int iter,
                                    const ReferenceTile& tile, bool protect_converged) {
-  const bool protect = UseExtPrior && protect_converged;
+  const bool protect = CompactProtected || (UseExtPrior && protect_converged);
   int width = cameras[0].width;
   int height = cameras[0].height;
   if (p.x >= width || p.y >= height) {
@@ -207,6 +207,10 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
     return;
   }
   float final_costs[8] = {};
+  // The per-source geometry loop inside this reduction is large. Keep the
+  // eight candidates in order without replicating the whole body on Pascal.
+  constexpr int kReductionUnroll = CompactProtected ? 1 : 8;
+#pragma unroll kReductionUnroll
   for (int i = 0; i < 8; ++i) {
     if (positions[i] < 0) {
       final_costs[i] = FLT_MAX;
@@ -259,7 +263,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
       }
     }
   }
-  const bool use_delaunay = params.planar_prior && plane_masks[center];
+  const bool use_delaunay = !CompactProtected && params.planar_prior && plane_masks[center];
   const bool use_ext = UseExtPrior && !use_delaunay && ext_alpha > 0.02f;
   if (use_delaunay) {
     float restricted_final_costs[8] = {0.0f};
@@ -311,6 +315,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
     if (use_ext) {
       float restricted_final_costs[8] = {0.0f};
       const float beta = 0.18f;
+#pragma unroll kReductionUnroll
       for (int i = 0; i < 8; ++i) {
         if (positions[i] >= 0) {
           if (protect && !ImprovesDataCost(final_costs[i], cost_now)) continue;
@@ -374,7 +379,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
     if (protect) best.photo = params.geom_consistency ? photo / weight_norm : cost_now;
   }
 
-  RefinePlane<CachedGray, UseExtPrior, ApdTaps, Extended>(
+  RefinePlane<CachedGray, UseExtPrior, ApdTaps, Extended, CompactProtected>(
       images, depths, cameras, &plane_hypotheses_now, &depth_now, &best, &state, view_weights,
       weight_norm, prior_planes, plane_masks, &restricted_cost, support, p, params, tile, protect,
       ext_alpha, ext_z, ext_plane);

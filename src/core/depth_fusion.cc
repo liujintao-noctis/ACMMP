@@ -92,6 +92,14 @@ struct Candidate {
   bool pending = false;
 };
 
+// Workers may estimate from an immutable occupancy snapshot. A failed
+// estimate can become valid if an earlier pixel claims a low-scoring vote.
+struct StripEstimate {
+  Point point;
+  int observation_count;
+  bool accepted;
+};
+
 // ValidateScene caps the source list at 32. Keep the per-pixel solve on the stack.
 constexpr int kMaxObservations = 33;
 
@@ -220,6 +228,24 @@ struct FusionPass {
     if (!maps[i].cost.empty() && !maps[j].cost.empty() &&
         maps[j].cost.at<float>(v, u) < maps[i].cost.at<float>(y, x))
       return ++weak_conflicts >= f.weak_conflict_views;
+    return false;
+  }
+
+  // Scan all non-reference cameras; reject once strong or weak free-space
+  // conflicts reach their configured threshold.
+  bool AnyViewRejectsVisibility(int i, int x, int y, XYZ p) const {
+    int strong = 0, weak_votes = 0;
+    for (int j = 0; j < int(frames.size()); ++j) {
+      if (i == j) continue;
+      const auto& other = frames[j].lens;
+      auto uv = ProjectWorldToCamera(other, p);
+      if (!(uv[0] >= 0.f && uv[0] < other.width - .5f && uv[1] >= 0.f &&
+            uv[1] < other.height - .5f))
+        continue;
+      if (VisibilityRejected(i, x, y, p, j, int(uv[0] + .5f), int(uv[1] + .5f), uv[2], strong,
+                             weak_votes))
+        return true;
+    }
     return false;
   }
 
@@ -459,6 +485,7 @@ struct FusionPass {
 
     int checks = 0, violations = 0;
     const bool check_visibility = weighted && f.visibility_conflicts && !prior &&
+                                  !(joint && f.visibility_all_views) &&
                                   WeakTexture(frames[i].color, x, y, f.reliability_max_var);
     int strong_conflicts = 0, weak_conflicts = 0;
     for (int k = 0; k < int(sources.size()); ++k) {
@@ -570,17 +597,7 @@ struct FusionPass {
       int votes = 0;
       for (size_t k = 0; k < sources.size(); ++k) votes += hits[k] >= 0;
       if (votes < required) return 0;
-      for (int j = 0; j < int(frames.size()); ++j) {
-        if (i == j) continue;
-        const auto& other = frames[j].lens;
-        auto uv = ProjectWorldToCamera(other, p);
-        if (!(uv[0] >= 0.f && uv[0] < other.width - .5f && uv[1] >= 0.f &&
-              uv[1] < other.height - .5f))
-          continue;
-        if (VisibilityRejected(i, x, y, p, j, int(uv[0] + .5f), int(uv[1] + .5f), uv[2],
-                               strong_conflicts, weak_conflicts))
-          return 0;
-      }
+      if (AnyViewRejectsVisibility(i, x, y, p)) return 0;
     }
     if (weak || prior) return required;
     if (proportional) {
@@ -678,9 +695,15 @@ struct FusionPass {
       // Reduce only the votes left after the coupled path's occupancy recheck.
       for (int k = 1; k < count; ++k) joint_sum += obs[k].joint_score;
       const auto& image = frames[ref.view].color;
-      bool flat =
-          WeakTexture(image, ref.pixel % image.cols, ref.pixel / image.cols, f.reliability_max_var);
+      const int x = ref.pixel % image.cols, y = ref.pixel / image.cols;
+      const bool flat = WeakTexture(image, x, y, f.reliability_max_var);
       if (joint_sum <= (count - 1) * (flat ? f.joint_weak_min_score : f.joint_min_score))
+        return false;
+      // The visibility veto depends only on the original reference ray and
+      // immutable maps. Test it after the joint score discards weak matches,
+      // before averaging. An occupancy change rechecks both predicates.
+      if (flat && f.visibility_conflicts && f.visibility_all_views &&
+          AnyViewRejectsVisibility(ref.view, x, y, ref.p))
         return false;
     }
     float footprint = Footprint(frames[ref.view].lens, ref.z);
@@ -1254,30 +1277,86 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
     for (size_t i = 0; i < frames.size(); ++i) {
       auto& f = frames[i];
       auto& c = f.lens;
+      if (c.width <= 0 || c.height <= 0) continue;
       int count = refs[i].size();
       // Workers only read immutable geometry. Recheck all occupancy bits at commit.
-      size_t row_bytes = size_t(c.width) * (count + 1) * sizeof(Observation);
-      int strip = refine ? std::clamp(int((16 << 20) / row_bytes), 1, 32) : 32;
+      size_t row_bytes =
+          size_t(c.width) * ((size_t(count) + 1) * sizeof(Observation) + sizeof(StripEstimate));
+      int strip =
+          std::min(c.height, refine ? int(std::clamp<size_t>((16u << 20) / row_bytes, 1, 32)) : 32);
+      // A hit is the validity bit for the corresponding observation. Reuse
+      // the strip without clearing hundreds of bytes of unused geometry per
+      // pixel. Each worker resets the small hit list before publishing it.
+      const size_t capacity = size_t(strip) * c.width;
+      std::vector<int> matches(refine ? 0 : capacity * count);
+      std::vector<uint8_t> required(capacity);
+      std::vector<Observation> observations(refine ? capacity * (count + 1) : 0);
+      std::vector<StripEstimate> estimates(refine ? capacity : 0);
       for (int y0 = 0; y0 < c.height; y0 += strip) {
         Cancelled(cancel);
         int rows = std::min(strip, c.height - y0);
-        std::vector<int> matches(size_t(rows) * c.width * count, -1);
-        std::vector<uint8_t> required(size_t(rows) * c.width);
-        std::vector<Observation> observations(refine ? size_t(rows) * c.width * (count + 1) : 0);
         pool.For(rows, [&](int row) {
           int y = row + y0;
           for (int x = 0; x < c.width; ++x) {
-            if (used[i][y * c.width + x]) continue;
             size_t q = size_t(row) * c.width + x;
-            auto* hits = matches.data() + q * count;
-            required[q] = refine ? fusion.Match<true>(i, x, y, refs[i], hits,
-                                                      observations.data() + q * (count + 1))
-                                 : fusion.Match(i, x, y, refs[i], hits);
+            if (used[i][y * c.width + x]) {
+              required[q] = 0;
+              continue;
+            }
+            if (!refine) {
+              auto* hits = matches.data() + q * count;
+              std::fill_n(hits, count, -1);
+              required[q] = fusion.Match(i, x, y, refs[i], hits);
+              continue;
+            }
+            int hits[kMaxObservations];
+            std::fill_n(hits, count, -1);
+            auto* obs = observations.data() + q * (count + 1);
+            const int need = fusion.Match<true>(i, x, y, refs[i], hits, obs);
+            required[q] = 0;
+            if (!need) continue;
+            int n = 1;
+            for (int k = 0; k < count; ++k) {
+              if (hits[k] < 0 || used[refs[i][k]][hits[k]] == stage) continue;
+              if (n != k + 1) obs[n] = obs[k + 1];
+              ++n;
+            }
+            if (n <= need) continue;
+            required[q] = need;
+            auto& estimate = estimates[q];
+            estimate.observation_count = n;
+            Candidate candidate;
+            estimate.accepted = fusion.Estimate(obs, n, need, candidate);
+            if (estimate.accepted) estimate.point = candidate.point;
           }
         });
-        for (int q = 0; q < rows * c.width; ++q) {
-          int offset = y0 * c.width + q;
+        for (size_t q = 0; q < size_t(rows) * size_t(c.width); ++q) {
+          size_t offset = size_t(y0) * size_t(c.width) + q;
           if (!required[q] || used[i][offset]) continue;
+          if (refine) {
+            // Commit in raster order. Only votes claimed earlier in this
+            // strip can change the result. Preserve source order and repeat
+            // the complete reduction on any change, including rejections.
+            auto* obs = observations.data() + q * (size_t(count) + 1);
+            auto& estimate = estimates[q];
+            int n = 1;
+            for (int k = 1; k < estimate.observation_count; ++k) {
+              if (used[obs[k].view][obs[k].pixel] == stage) continue;
+              if (n != k) obs[n] = obs[k];
+              ++n;
+            }
+            if (n != estimate.observation_count) {
+              Candidate candidate;
+              if (n <= required[q] || !fusion.Estimate(obs, n, required[q], candidate)) continue;
+              estimate.point = candidate.point;
+            } else if (!estimate.accepted) {
+              continue;
+            }
+            for (int k = 0; k < n; ++k) used[obs[k].view][obs[k].pixel] = stage;
+            batch.push_back(estimate.point);
+            if (batch.size() == 65536) flush();
+            continue;
+          }
           auto* hits = matches.data() + size_t(q) * count;
           // Only unused references can emit. Each source can confirm at most
           // one point per pass, including after the stricter pass used it.
@@ -1302,18 +1381,6 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
             if (!std::isfinite(p.dot(p)))
               throw Status{Error::kInternal, "non-finite point", "fusion"};
             batch.push_back({{p[0], p[1], p[2]}, {nd[0], nd[1], nd[2]}, {bgr[2], bgr[1], bgr[0]}});
-            if (batch.size() == 65536) flush();
-            continue;
-          }
-          if (refine) {
-            Candidate candidate;
-            if (!fusion.Reduce(observations.data() + size_t(q) * (count + 1), hits, count,
-                               required[q], candidate))
-              continue;
-            for (int k = 0; k < count; ++k)
-              if (hits[k] >= 0) used[refs[i][k]][hits[k]] = stage;
-            used[i][offset] = stage;
-            batch.push_back(candidate.point);
             if (batch.size() == 65536) flush();
             continue;
           }

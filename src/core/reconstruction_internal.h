@@ -54,5 +54,6 @@ void PackExternalPrior(const PriorView& prior, const Lens& lens, const Options& 
                        std::vector<float>& planes, std::vector<float>& meta);
 void FuseDepthMaps(const std::vector<Frame>&, const std::vector<Maps>&, const Neighbors&,
                    const Options&, ThreadPool&, ResultSink&, Statistics&, const std::atomic<bool>&);
-void RunReconstruction(const Scene&, Options, ResultSink&, Statistics&, const std::atomic<bool>&);
+void RunReconstruction(const Scene&, Options, ResultSink&, Statistics&, const std::atomic<bool>&,
+                       const PerformanceOptions&);
 }  // namespace acmmp::detail

@@ -3,6 +3,12 @@
 #include <algorithm>
 
 namespace acmmp::detail {
+size_t ReferenceCacheCount(size_t available, size_t reserved, size_t textures,
+                           size_t reference_bytes, size_t views) {
+  if (!reference_bytes || reserved >= available || textures >= available - reserved) return 0;
+  return std::min(views, (available - reserved - textures) / reference_bytes);
+}
+
 ImagePyramid PlanImagePyramid(const Camera& camera, const Options& options) {
   const int native = int(std::max(camera.width, camera.height));
   ImagePyramid p{options.max_image_size ? std::min(native, options.max_image_size) : native};

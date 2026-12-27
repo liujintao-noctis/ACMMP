@@ -262,17 +262,28 @@ TEST(Api, CompactApdDefaultsAndBounds) {
 
 TEST(Config, ReconstructionApdYaml) {
   const auto path = std::filesystem::path(cv::tempfile(".yaml"));
+  PerformanceOptions performance;
   auto load = [&](const char* fields) {
     std::ofstream(path) << "%YAML:1.0\n---\nreconstruction:\n  external_prior_apd: true\n"
                         << fields << "\noutput:\n  save_cost: true\n";
     Options o;
     io::OutputOptions output;
-    io::LoadPatchMatchConfig(path, o, output);
+    io::LoadPatchMatchConfig(path, o, output, &performance);
     EXPECT_TRUE(output.save_cost);
     EXPECT_TRUE(o.external_prior_apd);
     return o;
   };
   const auto legacy = load("  apd_num_anchors: 6");
+  EXPECT_EQ(performance.final_patchmatch_iterations, 0);
+  EXPECT_EQ(performance.final_geometric_iterations, -1);
+  EXPECT_FALSE(performance.cache_apd_references || performance.compact_protected_apd_update ||
+               performance.depth_metadata_only);
+  load(
+      "  final_patchmatch_iterations: 1\n  final_geometric_iterations: 0\n"
+      "  cache_apd_references: true\n  compact_protected_apd_update: true");
+  EXPECT_TRUE(performance.cache_apd_references && performance.compact_protected_apd_update);
+  EXPECT_EQ(performance.final_patchmatch_iterations, 1);
+  EXPECT_EQ(performance.final_geometric_iterations, 0);
   EXPECT_FALSE(legacy.center_cross || legacy.adaptive_propagation || legacy.spherical_refinement);
   auto extended = load(
       "  center_cross: true\n  adaptive_propagation: true\n"
@@ -529,6 +540,20 @@ TEST(Api, Errors) {
 #ifndef ACMMP_HAS_CUDA
   EXPECT_EQ(Error::kNoDevice, r.Reconstruct(Synthetic(), v).code);
 #endif
+}
+
+TEST(Api, RejectsInvalidFinalIterationCounts) {
+  Reconstructor engine;
+  PerformanceOptions o;
+  for (int value : {-1, 1001}) {
+    o.final_patchmatch_iterations = value;
+    EXPECT_EQ(engine.Initialize({}, o).code, Error::kInvalidArgument);
+  }
+  o.final_patchmatch_iterations = 0;
+  for (int value : {-2, 1001}) {
+    o.final_geometric_iterations = value;
+    EXPECT_EQ(engine.Initialize({}, o).code, Error::kInvalidArgument);
+  }
 }
 #ifdef ACMMP_HAS_CUDA
 Options GpuTestOptions() {
@@ -950,6 +975,82 @@ TEST(Gpu, CompactApdIsStableAcrossStreams) {
     EXPECT_EQ(one.maps[i].depth, two.maps[i].depth);
     EXPECT_EQ(one.maps[i].normal, two.maps[i].normal);
     EXPECT_EQ(one.maps[i].cost, two.maps[i].cost);
+  }
+}
+
+TEST(Gpu, CachedReferencesMatchAcrossSlotsAndPyramidLevels) {
+  auto scene = Synthetic();
+  constexpr int w = 127, h = 97;
+  std::vector<std::vector<float>> depths(scene.views.size(), std::vector<float>(w * h));
+  for (size_t i = 0; i < scene.views.size(); ++i) {
+    std::fill(depths[i].begin(), depths[i].end(), 1.7f + .1f * i);
+    scene.views[i].prior = {depths[i].data(), nullptr, nullptr, nullptr, w, h};
+  }
+  auto o = GpuTestOptions();
+  PerformanceOptions performance;
+  o.gpu_memory_budget_mb = 6144;
+  o.min_scale_size = 80;
+  o.external_prior_apd = o.use_external_prior = o.external_prior_diffuse = true;
+  o.external_prior_low_tex_var = 2000.f;
+  o.apd_taps = 9;
+  o.apd_num_anchors = 6;
+  o.gpu_streams = 1;
+  performance.final_patchmatch_iterations = 1;
+  performance.final_geometric_iterations = 1;
+  Reconstructor engine;
+  Result ref;
+  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, ref)));
+  o.gpu_streams = 2;
+  performance.cache_apd_references = true;
+  for (bool compact : {false, true}) {
+    performance.compact_protected_apd_update = compact;
+    Result result;
+    ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+    ASSERT_TRUE(bool(engine.Reconstruct(scene, result)));
+    EXPECT_GT(result.statistics.gpu_bytes, ref.statistics.gpu_bytes);
+    EXPECT_LE(result.statistics.gpu_bytes, uint64_t(o.gpu_memory_budget_mb) << 20);
+    ASSERT_EQ(result.maps.size(), ref.maps.size());
+    for (size_t j = 0; j < ref.maps.size(); ++j) {
+      EXPECT_EQ(result.maps[j].depth, ref.maps[j].depth);
+      EXPECT_EQ(result.maps[j].normal, ref.maps[j].normal);
+      EXPECT_EQ(result.maps[j].cost, ref.maps[j].cost);
+    }
+  }
+}
+
+TEST(Gpu, FinestPassBudgetAndDepthMetadata) {
+  auto scene = Synthetic();
+  auto o = GpuTestOptions();
+  PerformanceOptions performance;
+  o.min_scale_size = 80;
+  o.planar_prior = false;
+  o.geometric_iterations = 2;
+  performance.final_geometric_iterations = 1;
+  performance.final_patchmatch_iterations = 1;
+  Reconstructor engine;
+  Result full, cloud;
+  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, full)));
+  ASSERT_EQ(full.statistics.levels.size(), 2u);
+  EXPECT_EQ(full.statistics.problems, 5 * scene.views.size());
+  performance.depth_metadata_only = true;
+  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, cloud)));
+  ASSERT_EQ(cloud.maps.size(), full.maps.size());
+  for (size_t i = 0; i < cloud.maps.size(); ++i) {
+    EXPECT_EQ(cloud.maps[i].view_id, full.maps[i].view_id);
+    EXPECT_EQ(cloud.maps[i].camera.intrinsic, full.maps[i].camera.intrinsic);
+    EXPECT_FALSE(full.maps[i].depth.empty());
+    EXPECT_TRUE(cloud.maps[i].depth.empty() && cloud.maps[i].normal.empty() &&
+                cloud.maps[i].cost.empty());
+  }
+  EXPECT_EQ(full.statistics.valid_pixels, cloud.statistics.valid_pixels);
+  ASSERT_EQ(full.points.size(), cloud.points.size());
+  for (size_t i = 0; i < full.points.size(); ++i) {
+    EXPECT_EQ(full.points[i].xyz, cloud.points[i].xyz);
+    EXPECT_EQ(full.points[i].normal, cloud.points[i].normal);
+    EXPECT_EQ(full.points[i].rgb, cloud.points[i].rgb);
   }
 }
 

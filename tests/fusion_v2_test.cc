@@ -83,6 +83,27 @@ struct Rig : ResultSink {
   }
 };
 
+TEST(FusionV4, RechecksBothAcceptedAndRejectedEstimatesAfterAClaim) {
+  Rig r(2, 3, 35);
+  r.refs[1].clear();
+  r.refs[2].clear();
+  r.o.min_consistent_views = 1;
+  auto& f = r.o.fusion;
+  f.joint_consistency = f.visibility_conflicts = f.visibility_all_views = true;
+  // The two reference rays share source 1's pixel zero. For x=1 its
+  // round trip has a one-pixel error and contributes exp(-1).
+  r.frames[1].lens.K[0] = 40.f;
+  r.Set(0, 2.f, {0, 0, -1}, 1);
+  r.Set(2, 2.f, {0, 0, -1}, 1);
+  f.joint_weak_min_score = .85f;
+  ASSERT_EQ(r.Run(), 2u);  // Rejection becomes acceptance after x=0 commits.
+  EXPECT_NEAR(r.points[1].xyz[0], .02f, 1e-6f);
+  r.Set(2, 2.018f, {0, 0, -1}, 1);
+  f.joint_weak_min_score = .23f;
+  ASSERT_EQ(r.Run(), 1u);  // The remaining vote alone now scores too little.
+  EXPECT_NEAR(r.points[0].xyz[0], 0.f, 1e-6f);
+}
+
 TEST(FusionV4, JointScoreUsesRadiansAndOnlySupportingSources) {
   Rig r(3);
   auto& f = r.o.fusion;

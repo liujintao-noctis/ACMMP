@@ -1,5 +1,6 @@
-"""CPU regressions for prior alignment, geometry and streaming I/O. No torch/GT."""
+"""CPU regressions for prior alignment, geometry and streaming I/O. No GT."""
 import argparse
+import importlib.util
 import struct
 import sys
 import tempfile
@@ -225,6 +226,97 @@ class GeometryTest(unittest.TestCase):
 
 
 class PipelineTest(unittest.TestCase):
+    def test_preview_keeps_pair_order_and_scene_confidence(self):
+        class Model:
+            @classmethod
+            def from_pretrained(cls, path):
+                return cls()
+
+            def to(self, device):
+                return self
+
+            def eval(self):
+                return self
+
+        views = [make_view() for _ in range(3)]
+        for v, vid in zip(views, [10, 3, 8]):
+            v.vid = vid
+        depth = np.full((30, 40), 2., dtype=np.float32)
+        pred = [(v, [(depth, np.full_like(depth, v.vid))]) for v in views]
+        torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None))
+        for threshold, chosen in [(.7, [3]), (.95, [])]:
+            args = options("da3_moge_fast", "--moge-min-weak-fraction", str(threshold))
+            ratios = {10: .4, 3: .7, 8: .6}
+            with (tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(2) as pool,
+                  patch.dict(sys.modules, torch=torch),
+                  patch.object(gp, "da3_class", return_value=Model),
+                  patch.object(gp, "moge_class", return_value=Model) as load,
+                  patch.object(gp, "_weak_fraction", side_effect=lambda v: ratios[v.vid]),
+                  patch.object(gp, "run_da3_chunks", return_value=pred),
+                  patch.object(gp, "run_moge", return_value=[(views[1], depth)]) as infer):
+                args.out = Path(tmp)
+                stats, times = gp.generate(views, pool.submit(dict), args, pool,
+                                           SimpleNamespace(type="cpu"))
+                self.assertEqual([s["view_id"] for s in stats], [10, 3, 8])
+                self.assertEqual(gp.make_report(args, stats, times)["moge_views"], len(chosen))
+                self.assertEqual(load.called, bool(chosen))
+                self.assertEqual(infer.called, bool(chosen))
+                if chosen:
+                    self.assertEqual([v.vid for v in infer.call_args.args[1]], chosen)
+                self.assertEqual(len(list(args.out.glob("*.dmb"))), 9)
+                self.assertEqual(len(list(args.out.glob("*.png"))), 3)
+                np.testing.assert_allclose(gp.read_dmb(args.out / "00000008_conf.dmb"), 5 / 7)
+
+    def test_preview_texture_and_arguments(self):
+        for mode, threshold in [("moge", ".3"), ("da3_moge_fast", "nan"),
+                                ("da3_moge_fast", "1.1")]:
+            with self.assertRaises(SystemExit):
+                options(mode, "--moge-min-weak-fraction", threshold)
+        view = make_view()
+        with patch.object(cv2, "imread", return_value=np.full((10, 7), 200, np.uint8)):
+            self.assertEqual(gp._weak_fraction(view), 1.)
+        with patch.object(cv2, "imread", return_value=np.indices((10, 7))[0].astype(np.uint8) * 20):
+            self.assertEqual(gp._weak_fraction(view), 0.)
+
+    def test_local_loading_is_explicit_and_checks_only_selected_models(self):
+        self.assertFalse(options().fast_local)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                options("da3", "--fast-local", "--da3-model", tmp)
+            for name in ("config.json", "model.safetensors"):
+                (Path(tmp) / name).touch()
+            self.assertTrue(options("da3_analytic", "--fast-local", "--da3-model", tmp).fast_local)
+            with self.assertRaises(SystemExit):
+                options("da3_moge_fast", "--fast-local", "--da3-model", tmp)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
+    def test_local_loading_preserves_tied_weights_and_rejects_incomplete_state(self):
+        import torch
+
+        class SharedLayer(torch.nn.Module):
+            def __init__(self, width):
+                super().__init__()
+                self.steps = [x.item() for x in torch.linspace(0, 1, 2)]
+                self.a = torch.nn.Linear(width, width)
+                self.b = self.a
+
+        original = SharedLayer(3)
+        config = {"width": 3}
+        state = dict(original.named_parameters())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.pt"
+            torch.save({"model_config": config, "model": state}, path)
+            restored = gp._load_model(SharedLayer, path, True)
+        self.assertIs(restored.a.weight, restored.b.weight)
+        self.assertEqual(original.steps, restored.steps)
+        for name, value in restored.state_dict().items():
+            self.assertTrue(torch.equal(value, original.state_dict()[name]))
+        with self.assertRaisesRegex(RuntimeError, "Missing key"):
+            gp._assign_checkpoint(SharedLayer, config, {"a.weight": state["a.weight"]})
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            gp._assign_checkpoint(SharedLayer, config, {"a.weight": state["a.weight"].double()})
+        self.assertFalse(torch.empty(1).is_meta)
+
     def test_calibration_field_does_not_create_normal_seams(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = options()

@@ -20,6 +20,7 @@ class Reconstructor {
   Reconstructor(const Reconstructor&) = delete;
   Reconstructor& operator=(const Reconstructor&) = delete;
   Status Initialize(const Options& options);
+  Status Initialize(const Options& options, const PerformanceOptions& performance);
   Status Reconstruct(const Scene& scene, ResultSink& sink, Statistics& statistics);
   Status Reconstruct(const Scene& scene, Result& result);
   // Cooperative cancellation. May be invoked from another thread.
