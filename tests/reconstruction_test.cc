@@ -207,6 +207,20 @@ TEST(Fusion, MaskAndOrder) {
   ASSERT_EQ(result.points.size(), f.gray.total());
   EXPECT_EQ(result.points[0].rgb, (std::array<uint8_t, 3>{25, 100, 20}));
 }
+TEST(Api, LegacyViewAggregateDefaultsToNoPrior) {
+  const View v{42, {}, {}, {11, 12}};
+  EXPECT_EQ(v.source_view_ids, (std::vector<uint32_t>{11, 12}));
+  EXPECT_FALSE(v.prior.depth || v.prior.normal || v.prior.confidence || v.prior.edge);
+  EXPECT_EQ(v.prior.width, 0u);
+  EXPECT_EQ(v.prior.height, 0u);
+  Options options;
+  EXPECT_EQ(options.fusion_mode, 0);
+  EXPECT_TRUE(options.fusion.priors.empty());
+  Reconstructor engine;
+  EXPECT_TRUE(bool(engine.Initialize(options)));
+  EXPECT_TRUE(bool(engine.Initialize(options, {})));
+}
+
 TEST(Api, AdaptiveTopK) {
   EXPECT_EQ(InitialTopK(0, 8), 8);
   EXPECT_EQ(InitialTopK(0, 5), 5);

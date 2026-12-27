@@ -115,7 +115,7 @@ void PrepareNode(const RegisteredView& v, const SelectionOptions& o,
                  const std::vector<std::pair<int, const Observation*>>& obs,
                  const std::vector<Vec>& xyz, Node& n, ViewDecision& d) {
   detail::ValidateCameraAndImage(v.camera, v.image, v.view_id, true);
-  n.view = {v.view_id, v.camera, v.image, {}, {}};
+  n.view = {v.view_id, v.camera, v.image, {}};
   d.view_id = v.view_id;
   auto& c = n.view.camera;
   auto& t = c.T_cw;

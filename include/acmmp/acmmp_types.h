@@ -56,7 +56,7 @@ struct View {
   Camera camera;
   ImageView image;
   std::vector<uint32_t> source_view_ids;
-  PriorView prior;
+  PriorView prior{};
 };
 struct Scene {
   // Input order determines geometric update order. IDs need not be contiguous.
@@ -162,7 +162,7 @@ struct Options {
     float conflict_depth_ratio = 0.01f;
     int strong_conflict_views = 2;
     int weak_conflict_views = 4;
-  } fusion;
+  } fusion{};
 
   // Protect converged planes by default for compact APD. Set the second flag as
   // well to opt into the same policy with legacy 25-tap APD or without APD.
