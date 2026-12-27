@@ -44,6 +44,9 @@ TEST(Scene, InvalidInput) {
   v.image.stride = 1;
   EXPECT_THROW(ValidateScene(s, {}), Status);
   v.image.stride = 129;
+  v.camera.intrinsic[0] = 1.e-100;
+  EXPECT_THROW(ValidateScene(s, {}), Status);
+  v.camera.intrinsic[0] = 99;
   v.camera.T_cw[0] = -1;
   EXPECT_THROW(ValidateScene(s, {}), Status);
   v.camera.T_cw[0] = 1;
@@ -1559,7 +1562,7 @@ TEST(Gpu, ExternalPriorTexturelessCompletion) {
   std::vector<float> p_conf(w * h, 0.95f);
   for (size_t i = 0; i < w * h; ++i) p_normal[3 * i + 2] = -1.0f;
   for (auto& view : scene.views) {
-    view.image.data = blank.data();
+    view.image = {blank.data(), w, h, w, PixelFormat::kGray8};
     view.prior = {p_depth.data(), p_normal.data(), p_conf.data(), nullptr, w, h};
   }
   auto o = GpuTestOptions();
@@ -1578,13 +1581,12 @@ TEST(Gpu, ExternalPriorTexturelessCompletion) {
   EXPECT_GT(res.statistics.valid_pixels, 0u);
   EXPECT_GT(res.points.size(), 0u);
   // Completed textureless pixels must carry the sentinel cost (1.95f).
-  bool saw_sentinel = false;
-  for (float c : res.maps[0].cost)
-    if (std::abs(c - 1.95f) < 1e-3f) {
-      saw_sentinel = true;
-      break;
-    }
-  EXPECT_TRUE(saw_sentinel);
+  ASSERT_EQ(res.maps.size(), scene.views.size());
+  for (const auto& map : res.maps) {
+    ASSERT_EQ(map.cost.size(), size_t(w) * h);
+    EXPECT_TRUE(std::all_of(map.cost.begin(), map.cost.end(),
+                            [](float c) { return std::abs(c - 1.95f) < 1e-3f; }));
+  }
 }
 }  // namespace acmmp
 #endif

@@ -91,7 +91,9 @@ void ValidateCameraAndImage(const Camera& c, const ImageView& im, uint32_t view_
   const auto& k = c.intrinsic;
   for (auto x : k)
     if (!std::isfinite(float(x))) fail("invalid K");
-  if (!(k[0] > 0 && k[4] > 0 && k[1] == 0 && k[3] == 0 && k[6] == 0 && k[7] == 0 && k[8] == 1 &&
+  if (!(float(k[0]) > 0 && float(k[4]) > 0 && std::isfinite(1.f / float(k[0])) &&
+        std::isfinite(1.f / float(k[4])) &&
+        k[1] == 0 && k[3] == 0 && k[6] == 0 && k[7] == 0 && k[8] == 1 &&
         ((derive_depth && c.depth_min == 0 && c.depth_max == 0) ||
          (float(c.depth_min) > 0 && float(c.depth_max) > float(c.depth_min) &&
           std::isfinite(float(c.depth_max))))))

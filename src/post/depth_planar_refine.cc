@@ -41,9 +41,11 @@ void CheckCamera(const Camera& c) {
   const auto& t = c.T_cw;
   auto finite = [](double x) { return std::isfinite(float(x)); };
   cv::Matx33d r(t[0], t[1], t[2], t[4], t[5], t[6], t[8], t[9], t[10]);
-  if (!c.width || !c.height || (uint64_t(c.width) + 2) * (uint64_t(c.height) + 2) > INT32_MAX ||
+  if (!c.width || !c.height || c.width > INT32_MAX || c.height > INT32_MAX ||
+      (uint64_t(c.width) + 2) * (uint64_t(c.height) + 2) > INT32_MAX ||
       !std::all_of(k.begin(), k.end(), finite) || !std::all_of(t.begin(), t.end(), finite) ||
-      !(k[0] > 0 && k[4] > 0) || k[1] != 0 || k[3] != 0 || k[6] != 0 || k[7] != 0 || k[8] != 1 ||
+      !(k[0] > 0 && k[4] > 0 && finite(1 / k[0]) && finite(1 / k[4])) ||
+      k[1] != 0 || k[3] != 0 || k[6] != 0 || k[7] != 0 || k[8] != 1 ||
       cv::norm(r * r.t() - cv::Matx33d::eye()) > 1.e-4 || cv::determinant(r) < 0 || t[12] ||
       t[13] || t[14] || t[15] != 1)
     throw std::invalid_argument("invalid pinhole camera or T_cw");
@@ -81,7 +83,7 @@ void Smooth(std::vector<Pixel>& pixels, const std::vector<float>& confidence, co
           // n_j . ray_j = n_j . ray_i + n_j . (ray_j - ray_i).
           const float delta = std::abs(off) == 1 ? q.n[0] * rays.fx_inv : q.n[1] * rays.fy_inv;
           const float projected = q.z * (1.f + (off < 0 ? -delta : delta) / denom);
-          if (std::abs(projected - p.z) >= .03f * p.z) continue;
+          if (!std::isfinite(projected) || std::abs(projected - p.z) >= .03f * p.z) continue;
           float weight = spatial * confidence[i + off] *
                          std::exp((std::min(1.f, p.n.dot(q.n)) - 1.f) / o.sigma_normal);
           total += weight;

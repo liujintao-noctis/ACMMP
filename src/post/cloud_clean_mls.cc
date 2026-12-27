@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <opencv2/core.hpp>
 #include <sstream>
 #include <stdexcept>
@@ -202,6 +204,8 @@ Neighborhood Measure(const SpatialIndex& index, int i) {
     d[k] = dist;
   });
   const float eighth2 = d.back();
+  if (!std::isfinite(eighth2))
+    throw std::invalid_argument("neighbor distances outside float range");
   float sum = 0;
   for (float& r : d) {
     r = std::sqrt(r);
@@ -308,6 +312,8 @@ Projection Project(const SpatialIndex& index, int i, float spacing, const std::v
   const Vec p = index.sites[i].p, n = normals[i];
   if (spacing <= 0 || Squared(n) < .5f) return {};
   const float radius2 = 6.25f * spacing * spacing;
+  if (!(radius2 > 0.f) || !std::isfinite(radius2) || !std::isfinite(1.f / radius2))
+    throw std::invalid_argument("neighborhood radius outside float range");
   const float inv = 1.f / radius2;
   constexpr float cos20 = .93969262f;
   Vec sum{};
@@ -338,7 +344,8 @@ Projection Project(const SpatialIndex& index, int i, float spacing, const std::v
   float length = std::sqrt(Squared(sum));
   float coherence = length / weight;
   if (coherence > .975f && sum.dot(n) < min_cos * length) return {offsets[i], true};
-  if (!smooth || compatible < 6 || compatible * 2 < count || den <= 0) return {offsets[i], false};
+  if (!smooth || compatible < 6 || compatible < count - compatible || den <= 0)
+    return {offsets[i], false};
   // Include dissimilar neighbors in the dispersion test, even though they have
   // no weight in the plane fit. This freezes the crease between orthogonal walls.
   float gain = .9f * std::clamp((coherence - .93f) / .07f, 0.f, 1.f);
@@ -425,16 +432,18 @@ std::vector<Point> ReadCloud(const fs::path& path) {
 
 void WriteCloud(const fs::path& path, const std::vector<Point>& points) {
   CheckEndian();
-  if (fs::exists(fs::symlink_status(path)))
-    throw std::runtime_error("output already exists: " + path.string());
   if (path.has_parent_path()) fs::create_directories(path.parent_path());
-  std::ofstream out;
-  out.exceptions(std::ios::badbit | std::ios::failbit);
-  out.open(path, std::ios::binary);
-  out << "ply\nformat binary_little_endian 1.0\nelement vertex " << points.size()
-      << "\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\n"
-         "property float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\n"
-         "property uchar blue\nend_header\n";
+  // Exclusive creation closes the race between a path check and a truncating open.
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> out(std::fopen(path.c_str(), "wbx"),
+                                                        &std::fclose);
+  if (!out) throw std::runtime_error("cannot create new PLY: " + path.string());
+  if (std::fprintf(out.get(),
+                   "ply\nformat binary_little_endian 1.0\nelement vertex %zu\n"
+                   "property float x\nproperty float y\nproperty float z\nproperty float nx\n"
+                   "property float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\n"
+                   "property uchar blue\nend_header\n",
+                   points.size()) < 0)
+    throw std::runtime_error("cannot write PLY header: " + path.string());
   std::vector<char> bytes(kBatch * kRecord);
   for (size_t start = 0; start < points.size(); start += kBatch) {
     size_t count = std::min(kBatch, points.size() - start);
@@ -445,9 +454,10 @@ void WriteCloud(const fs::path& path, const std::vector<Point>& points) {
       std::memcpy(data + 12, p.normal.data(), 12);
       std::memcpy(data + 24, p.rgb.data(), 3);
     }
-    out.write(bytes.data(), std::streamsize(count * kRecord));
+    if (std::fwrite(bytes.data(), kRecord, count, out.get()) != count)
+      throw std::runtime_error("cannot write PLY vertices: " + path.string());
   }
-  out.close();
+  if (std::fclose(out.release())) throw std::runtime_error("cannot close PLY: " + path.string());
 }
 
 CloudCleanStats CleanCloud(std::vector<Point>& points, const CloudCleanOptions& o) {

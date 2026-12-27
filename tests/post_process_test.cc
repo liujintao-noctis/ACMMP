@@ -5,6 +5,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <opencv2/imgcodecs.hpp>
 #include <random>
@@ -130,6 +131,15 @@ TEST(CloudClean, ScalingAndThreadCountPreserveSelection) {
     ASSERT_EQ(a[i].rgb, b[i].rgb);
     for (int k = 0; k < 3; ++k) ASSERT_NEAR(a[i].xyz[k] * 32.f, b[i].xyz[k], 1.e-6);
   }
+}
+
+TEST(CloudClean, RejectsUnrepresentableNeighborhoodWeights) {
+  auto points = NoisyWall(5);
+  for (auto& p : points)
+    for (auto& v : p.xyz) v *= 1.e-19f;
+  CloudCleanOptions o;
+  o.min_cluster = 0;
+  EXPECT_THROW(CleanCloud(points, o), std::invalid_argument);
 }
 
 TEST(CloudClean, MedianOfEightMatchesBruteForce) {
@@ -261,6 +271,15 @@ TEST(DepthRefine, RejectsNonplanarConnectedSurfaceAndInvalidInput) {
   EXPECT_THROW(RefineDepth(map, {}, {}, o), std::runtime_error);
 }
 
+TEST(DepthRefine, RejectsOverflowingPaddedGridAndSingularFloatRays) {
+  auto map = FlatMap(2, 2);
+  map.camera.width = map.camera.height = UINT32_MAX - 1;
+  EXPECT_THROW(RefineDepth(map, {}, {}), std::invalid_argument);
+  map = FlatMap(2, 2);
+  map.camera.intrinsic[0] = 1.e-100;
+  EXPECT_THROW(RefineDepth(map, {}, {}), std::invalid_argument);
+}
+
 TEST(DepthRefine, WorldNormalsAndSlantedPlaneUseCameraCoordinates) {
   constexpr int w = 31, h = 21;
   auto map = FlatMap(w, h);
@@ -356,6 +375,28 @@ TEST(CloudClean, BinaryPlyRoundTripAndTruncation) {
   }
   fs::resize_file(ply, fs::file_size(ply) - 1);
   EXPECT_THROW(ReadCloud(ply), std::runtime_error);
+}
+
+TEST(CloudClean, ExclusiveOutputAcrossWritersAndDanglingSymlinks) {
+  Scratch files;
+  auto ply = files.dir / "new.ply";
+  auto points = NoisyWall(5);
+  auto write = [&] {
+    try {
+      WriteCloud(ply, points);
+      return true;
+    } catch (const std::runtime_error&) {
+      return false;
+    }
+  };
+  auto first = std::async(std::launch::async, write);
+  const bool second = write();
+  EXPECT_NE(first.get(), second);
+  EXPECT_EQ(ReadCloud(ply).size(), points.size());
+  const auto link = files.dir / "link.ply";
+  fs::create_symlink("missing.ply", link);
+  EXPECT_THROW(WriteCloud(link, points), std::runtime_error);
+  EXPECT_FALSE(fs::exists(files.dir / "missing.ply"));
 }
 
 TEST(DepthRefine, ReadWriteCacheWithAndWithoutCost) {
