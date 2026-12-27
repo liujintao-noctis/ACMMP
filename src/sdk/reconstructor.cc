@@ -30,9 +30,11 @@ class Reconstructor::Impl {
 };
 Reconstructor::Reconstructor() : impl_(std::make_unique<Impl>()) {}
 Reconstructor::~Reconstructor() = default;
-Status Reconstructor::Initialize(const Options& o) { return Initialize(o, {}); }
+Status Reconstructor::Initialize(const Options& o) {
+  return Initialize(o, PerformanceOptions{}, AccuracyOptions{});
+}
 Status Reconstructor::Initialize(const Options& o, const PerformanceOptions& performance) {
-  return Initialize(o, performance, {});
+  return Initialize(o, performance, AccuracyOptions{});
 }
 Status Reconstructor::Initialize(const Options& o, const PerformanceOptions& performance,
                                  const AccuracyOptions& accuracy) {

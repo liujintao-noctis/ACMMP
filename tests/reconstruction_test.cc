@@ -183,7 +183,7 @@ TEST(Prior, ConstantDepth) {
     }
   }
 }
-struct Count : ResultSink {
+struct Count : ReportingSink {
   std::vector<Point> points;
   Status OnDepth(const DepthMap&) override { return {}; }
   Status OnPoints(const Point* p, size_t n) override {
@@ -290,7 +290,8 @@ TEST(Config, ReconstructionApdYaml) {
                         << fields << "\noutput:\n  save_cost: true\n";
     Options o;
     io::OutputOptions output;
-    io::LoadPatchMatchConfig(path, o, output, &performance);
+    AccuracyOptions accuracy;
+    io::LoadPatchMatchConfig(path, o, output, performance, accuracy);
     EXPECT_TRUE(output.save_cost);
     EXPECT_TRUE(o.external_prior_apd);
     return o;
@@ -298,12 +299,9 @@ TEST(Config, ReconstructionApdYaml) {
   const auto legacy = load("  apd_num_anchors: 6");
   EXPECT_EQ(performance.final_patchmatch_iterations, 0);
   EXPECT_EQ(performance.final_geometric_iterations, -1);
-  EXPECT_FALSE(performance.cache_apd_references || performance.compact_protected_apd_update ||
-               performance.depth_metadata_only);
-  load(
-      "  final_patchmatch_iterations: 1\n  final_geometric_iterations: 0\n"
-      "  cache_apd_references: true\n  compact_protected_apd_update: true");
+  EXPECT_FALSE(performance.depth_metadata_only);
   EXPECT_TRUE(performance.cache_apd_references && performance.compact_protected_apd_update);
+  load("  final_patchmatch_iterations: 1\n  final_geometric_iterations: 0");
   EXPECT_EQ(performance.final_patchmatch_iterations, 1);
   EXPECT_EQ(performance.final_geometric_iterations, 0);
   EXPECT_FALSE(legacy.center_cross || legacy.adaptive_propagation || legacy.spherical_refinement);
@@ -604,18 +602,17 @@ TEST(Api, RejectsInvalidFinalIterationCounts) {
   }
 }
 
-TEST(Api, JointPriorPenaltyRequiresWeightedJointFusionAndAlignedMaps) {
+TEST(Api, JointPriorPenaltyIsConditionalAndChecksSuppliedMaps) {
   Reconstructor engine;
   Options options;
   AccuracyOptions accuracy;
-  accuracy.adaptive_joint_score = true;
-  EXPECT_EQ(engine.Initialize(options, {}, accuracy).code, Error::kInvalidArgument);
-  accuracy.adaptive_joint_score = false;
-  accuracy.joint_prior_penalty = .8f;
-  EXPECT_EQ(engine.Initialize(options, {}, accuracy).code, Error::kInvalidArgument);
+  ASSERT_TRUE(bool(engine.Initialize(options, {}, accuracy)));
+  EXPECT_FALSE(EffectiveAccuracy(options, accuracy).Enabled());
   options.fusion_mode = 1;
-  EXPECT_EQ(engine.Initialize(options, {}, accuracy).code, Error::kInvalidArgument);
-  options.fusion.joint_consistency = true;
+  const auto measured = EffectiveAccuracy(options, accuracy);
+  EXPECT_FLOAT_EQ(measured.joint_prior_penalty, 0.f);
+  EXPECT_TRUE(measured.adaptive_joint_score);
+  EXPECT_FLOAT_EQ(measured.high_coverage_conflict_depth_ratio, .005f);
   for (float bad : {-1.f, 2.01f, std::numeric_limits<float>::infinity(),
                     std::numeric_limits<float>::quiet_NaN()}) {
     accuracy.joint_prior_penalty = bad;
@@ -625,6 +622,8 @@ TEST(Api, JointPriorPenaltyRequiresWeightedJointFusionAndAlignedMaps) {
   ASSERT_TRUE(bool(engine.Initialize(options, {}, accuracy)));
   Result output;
   auto scene = Synthetic();
+  options.fusion.priors.resize(1);
+  ASSERT_TRUE(bool(engine.Initialize(options, {}, accuracy)));
   auto status = engine.Reconstruct(scene, output);
   EXPECT_EQ(status.code, Error::kInvalidArgument);
   EXPECT_EQ(status.stage, "validate");
@@ -646,10 +645,13 @@ TEST(Api, HighCoverageCheckRequiresValidConflictSettings) {
   o.fusion.joint_consistency = true;
   AccuracyOptions accuracy;
   accuracy.high_coverage_conflict_depth_ratio = .008f;
-  EXPECT_EQ(engine.Initialize(o, {}, accuracy).code, Error::kInvalidArgument);
+  o.fusion.visibility_conflicts = false;
+  EXPECT_FLOAT_EQ(EffectiveAccuracy(o, accuracy).high_coverage_conflict_depth_ratio, 0.f);
   o.fusion.visibility_conflicts = true;
-  EXPECT_EQ(engine.Initialize(o, {}, accuracy).code, Error::kInvalidArgument);
+  o.fusion.visibility_all_views = false;
+  EXPECT_FLOAT_EQ(EffectiveAccuracy(o, accuracy).high_coverage_conflict_depth_ratio, 0.f);
   o.fusion.visibility_all_views = true;
+  EXPECT_FLOAT_EQ(EffectiveAccuracy(o, accuracy).high_coverage_conflict_depth_ratio, .008f);
   EXPECT_TRUE(bool(engine.Initialize(o, {}, accuracy)));
   for (float bad : {-1.f, o.free_space_ratio, 1.f, std::numeric_limits<float>::quiet_NaN()}) {
     accuracy.high_coverage_conflict_depth_ratio = bad;
@@ -664,7 +666,7 @@ Options GpuTestOptions() {
   return o;
 }
 
-TEST(Gpu, JointPriorCheckPreservesAllMapsAndResetsOnLegacyInitialize) {
+TEST(Gpu, AllInitializeOverloadsUseAlignedPriorsWithoutChangingMatching) {
   auto scene = Synthetic();
   std::vector<float> z(127 * 97, 2.f), confidence(z.size(), 1.f);
   auto o = GpuTestOptions();
@@ -682,7 +684,9 @@ TEST(Gpu, JointPriorCheckPreservesAllMapsAndResetsOnLegacyInitialize) {
   }
   Reconstructor engine;
   Result base, checked, reset;
-  ASSERT_TRUE(bool(engine.Initialize(o)));
+  AccuracyOptions without_penalty;
+  without_penalty.joint_prior_penalty = 0.f;
+  ASSERT_TRUE(bool(engine.Initialize(o, {}, without_penalty)));
   ASSERT_TRUE(bool(engine.Reconstruct(scene, base)));
   ASSERT_GT(base.points.size(), 0u);
   std::vector<std::vector<float>> contradictory(base.maps.size());
@@ -704,7 +708,13 @@ TEST(Gpu, JointPriorCheckPreservesAllMapsAndResetsOnLegacyInitialize) {
     EXPECT_EQ(base.maps[i].normal, checked.maps[i].normal);
     EXPECT_EQ(base.maps[i].cost, checked.maps[i].cost);
   }
-  ASSERT_TRUE(bool(engine.Initialize(o, {})));
+  for (int args : {1, 2}) {
+    ASSERT_TRUE(bool(args == 1 ? engine.Initialize(o) : engine.Initialize(o, {})));
+    ASSERT_TRUE(bool(engine.Reconstruct(scene, reset)));
+    EXPECT_TRUE(reset.points.empty());
+    EXPECT_EQ(base.maps[0].depth, reset.maps[0].depth);
+  }
+  ASSERT_TRUE(bool(engine.Initialize(o, {}, without_penalty)));
   ASSERT_TRUE(bool(engine.Reconstruct(scene, reset)));
   ASSERT_EQ(base.points.size(), reset.points.size());
   for (size_t i = 0; i < base.points.size(); ++i) {
@@ -712,6 +722,19 @@ TEST(Gpu, JointPriorCheckPreservesAllMapsAndResetsOnLegacyInitialize) {
     EXPECT_EQ(base.points[i].normal, reset.points[i].normal);
     EXPECT_EQ(base.points[i].rgb, reset.points[i].rgb);
   }
+  // Isolate fusion by omitting the priors from matching. Switching from
+  // explicit fusion priors to fully aligned View inputs must be equivalent.
+  o.use_external_prior = false;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, base)));
+  for (size_t i = 0; i < scene.views.size(); ++i) scene.views[i].prior = o.fusion.priors[i];
+  o.fusion.priors.clear();
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, checked)));
+  EXPECT_EQ(checked.points.size(), base.points.size());
+  ASSERT_TRUE(bool(engine.Initialize(o, {}, without_penalty)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, reset)));
+  EXPECT_GT(reset.points.size(), checked.points.size());
 }
 
 TEST(Gpu, CenterCrossSeesOnePixelWideLinesWithAndWithoutCompactApd) {
@@ -1188,20 +1211,20 @@ TEST(Gpu, CachedReferencesMatchAcrossSlotsAndPyramidLevels) {
   ASSERT_TRUE(bool(engine.Initialize(o, performance)));
   ASSERT_TRUE(bool(engine.Reconstruct(scene, ref)));
   o.gpu_streams = 2;
-  performance.cache_apd_references = true;
-  for (bool compact : {false, true}) {
-    performance.compact_protected_apd_update = compact;
-    Result result;
-    ASSERT_TRUE(bool(engine.Initialize(o, performance)));
-    ASSERT_TRUE(bool(engine.Reconstruct(scene, result)));
-    EXPECT_GT(result.statistics.gpu_bytes, ref.statistics.gpu_bytes);
-    EXPECT_LE(result.statistics.gpu_bytes, uint64_t(o.gpu_memory_budget_mb) << 20);
-    ASSERT_EQ(result.maps.size(), ref.maps.size());
-    for (size_t j = 0; j < ref.maps.size(); ++j) {
-      EXPECT_EQ(result.maps[j].depth, ref.maps[j].depth);
-      EXPECT_EQ(result.maps[j].normal, ref.maps[j].normal);
-      EXPECT_EQ(result.maps[j].cost, ref.maps[j].cost);
-    }
+  // SDK 3.0 callers compiled before automatic dispatch pass two zero bytes.
+  performance.cache_apd_references = false;
+  performance.compact_protected_apd_update = false;
+  Result result;
+  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, result)));
+  EXPECT_EQ(result.statistics.hardware, ref.statistics.hardware);
+  EXPECT_GT(result.statistics.gpu_bytes, ref.statistics.gpu_bytes);
+  EXPECT_LE(result.statistics.gpu_bytes, uint64_t(o.gpu_memory_budget_mb) << 20);
+  ASSERT_EQ(result.maps.size(), ref.maps.size());
+  for (size_t j = 0; j < ref.maps.size(); ++j) {
+    EXPECT_EQ(result.maps[j].depth, ref.maps[j].depth);
+    EXPECT_EQ(result.maps[j].normal, ref.maps[j].normal);
+    EXPECT_EQ(result.maps[j].cost, ref.maps[j].cost);
   }
 }
 
@@ -1598,7 +1621,7 @@ Scene TenViews() {
   }
   return s;
 }
-TEST(Gpu, ProtectedExtendedApdMatchesOriginalBytes) {
+TEST(Gpu, AutomaticExtendedApdMatchesGeneralTileBytes) {
   auto scene = TenViews();
   constexpr int w = 127, h = 97;
   std::vector<float> depth(w * h, 2.f);
@@ -1620,18 +1643,32 @@ TEST(Gpu, ProtectedExtendedApdMatchesOriginalBytes) {
   Options o;
   PerformanceOptions performance;
   io::OutputOptions output;
-  auto config = std::filesystem::path(__FILE__).parent_path().parent_path() / "config" /
-                "indoor_p1_apd_v4_fast.yaml";
-  io::LoadPatchMatchConfig(config, o, output, &performance);
+  AccuracyOptions accuracy;
+  io::LoadPatchMatchConfig({}, o, output, performance, accuracy);
   o.min_scale_size = 80;
   Reconstructor engine;
   Result ref, fast;
-  ASSERT_FALSE(performance.compact_protected_apd_update);
-  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
-  ASSERT_TRUE(bool(engine.Reconstruct(scene, ref)));
-  performance.compact_protected_apd_update = true;
-  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  ASSERT_TRUE(bool(engine.Initialize(o)));
   ASSERT_TRUE(bool(engine.Reconstruct(scene, fast)));
+  // The extended stencil requires 256 threads. A valid 128-thread profile
+  // exercises the general kernel without a test-only dispatch switch.
+  const auto profile = std::filesystem::path(cv::tempfile(".json"));
+  {
+    cv::FileStorage out(profile.string(), cv::FileStorage::WRITE);
+    out << "profiles"
+        << "["
+        << "{"
+        << "version" << 2 << "hardware" << fast.statistics.hardware << "sources" << 9 << "edge" << w
+        << "threads" << 6 << "streams" << 2 << "block_width" << 16 << "block_height" << 8
+        << "shared_gray" << 1 << "}"
+        << "]";
+  }
+  o.profile_path = profile.string();
+  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  auto status = engine.Reconstruct(scene, ref);
+  std::filesystem::remove(profile);
+  ASSERT_TRUE(bool(status)) << status.message;
+  EXPECT_TRUE(ref.statistics.tuned);
   ASSERT_EQ(fast.statistics.levels.size(), 2u);
   ASSERT_EQ(fast.statistics.problems, ref.statistics.problems);
   ASSERT_GT(ref.statistics.valid_pixels, 0u);
@@ -1675,14 +1712,28 @@ TEST(Gpu, ProtectedExtendedApdPartialTiles) {
   o.apd_taps = 9;
   o.patchmatch_iterations = o.geometric_iterations = 2;
   PerformanceOptions performance;
-  performance.compact_protected_apd_update = true;
+  performance.cache_apd_references = performance.compact_protected_apd_update = false;
   Reconstructor engine;
   ASSERT_TRUE(bool(engine.Initialize(o, performance)));
-  Result result;
-  auto status = engine.Reconstruct(scene, result);
+  struct Recorder : ReportingSink {
+    std::vector<DepthMap> maps;
+    Status OnDepth(const DepthMap& map) override {
+      maps.push_back(map);
+      return {};
+    }
+    Status OnPoints(const Point*, size_t) override { return {}; }
+  } result;
+  Statistics stats;
+  auto status = engine.Reconstruct(scene, result, stats);
   ASSERT_TRUE(bool(status)) << status.message;
   ASSERT_EQ(result.maps.size(), scene.views.size());
-  EXPECT_GT(result.statistics.valid_pixels, 0u);
+  EXPECT_GT(stats.valid_pixels, 0u);
+  EXPECT_EQ(result.apd.reference_cache_hits, 2 * scene.views.size());
+  if (stats.hardware.find(" sm61 ") != std::string::npos) {
+    EXPECT_EQ(result.apd.compact_update_launches, 4 * stats.problems);
+  } else {
+    EXPECT_EQ(result.apd.compact_update_launches, 0u);
+  }
   for (const auto& map : result.maps) {
     EXPECT_EQ(map.camera.width, 33u);
     EXPECT_EQ(map.camera.height, 25u);
@@ -1704,6 +1755,36 @@ TEST(Gpu, MoreThanEightSourcesAndNoPrior) {
   ASSERT_TRUE(bool(status)) << status.message;
   EXPECT_EQ(result.statistics.problems, 10u);
   EXPECT_EQ(result.maps.size(), 10u);
+}
+TEST(Gpu, CompactDispatchCountsOnlyEligibleJobsAndResetsBetweenRuns) {
+  auto scene = TenViews();
+  std::vector<float> depth(127 * 97, 2.f);
+  for (auto& v : scene.views) {
+    if (v.view_id != 0) v.prior = {depth.data(), nullptr, nullptr, nullptr, 127, 97};
+    if (v.view_id != 1) v.source_view_ids.resize(8);
+  }
+  auto o = GpuTestOptions();
+  o.use_external_prior = o.external_prior_apd = true;
+  o.external_prior_skip_delaunay = false;
+  o.center_cross = o.adaptive_propagation = true;
+  o.apd_taps = 9;
+  o.patchmatch_iterations = 1;
+  o.geometric_iterations = 0;
+  Reconstructor engine;
+  Count sink;
+  Statistics stats;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, sink, stats)));
+  // Ten photo and ten Delaunay jobs. Only eight photo jobs qualify.
+  EXPECT_EQ(stats.problems, 20u);
+  EXPECT_EQ(sink.apd.compact_update_launches,
+            stats.hardware.find(" sm61 ") == std::string::npos ? 0u : 16u);
+  EXPECT_EQ(sink.apd.reference_cache_hits, 0u);
+  o.apd_taps = 13;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, sink, stats)));
+  EXPECT_EQ(sink.apd.compact_update_launches, 0u);
+  EXPECT_EQ(sink.apd.reference_cache_hits, 0u);
 }
 TEST(Gpu, CompactApdMoreThanEightSources) {
   auto scene = TenViews();

@@ -2,14 +2,23 @@
 
 Linux C++17 / CUDA 多视图稠密重建库。输入是已去畸变的针孔影像、逐帧位姿、深度范围和共视邻图。输出是深度、法线、匹配代价和带颜色及法线的世界坐标点云。
 
-默认保留每张输入图的原始尺寸，金字塔最多 4 层，包含原图层。需要限制资源时，可用 `--max-size 1000` 或 `reconstruction.max_image_size: 1000` 把长边限制为 1000 像素。值为 0 时按原图处理。大图请先核对主机内存与 GPU 预算。
+通用入口默认保留每张输入图的原始尺寸，金字塔最多 4 层，包含原图层。需要限制资源时，可用 `--max-size 1000` 或 `reconstruction.max_image_size: 1000` 把长边限制为 1000 像素。值为 0 时按原图处理。大图请先核对主机内存与 GPU 预算。
 
 ## SDK 目录
 
 - [公开接口](include/acmmp/acmmp.h)和[视图选择](include/acmmp/view_selection.h)对外提供内存 API，[src/sdk/](src/sdk/) 实现 SDK 入口和错误转换。
 - [sdk/](sdk/README.md) 提供打包规则、外部工程接入说明和本地生成的 CPU、CUDA 两套安装目录。构建目标和安装组件统一使用 `acmmp_sdk`。
-- 室内场景可使用[多视角几何筛选](docs/ACMMP_v4.md)和[速度配置](docs/ACMMP_v4_speed.md)。从 2.0 更新的 C++ 调用方请删除 `Options::fusion_stage` 并使用配套头文件重新构建。
-- 保持 v4 输出时，参见 [v5 无损加速与逐文件校验](docs/ACMMP_v5_speed.md)。使用同一批先验和深度图评估 [v5 精度配置](docs/ACMMP_v5.md)时，只需回放融合。精度配置会改变点云。
+- [室内 V5 重建](docs/ACMMP_v5.md)直接使用亚像素融合、先验复核和自适应评分。详见[自动加速与校验](docs/ACMMP_v5_speed.md)、[几何参数](docs/ACMMP_v4.md)和[旧预设迁移](docs/ACMMP_v4_speed.md)。
+
+## 室内 V5 重建
+
+准备好[已对齐的先验](docs/ACMMP_v5.md#运行)后，执行一次重建即可得到最终点云。指定 `--priors` 且省略配置时，两条工具命令共用内置的 [V5 配置](config/indoor_p1_apd_v5_accuracy.yaml)，长边上限 1600 像素。输出目录必须是新目录。
+
+```bash
+install/bin/acmmp_reconstruct --input "$SCENE" --priors "$PRIORS" --output "$OUT"
+```
+
+运行后查看 `stats.json` 中的紧致核启动次数和 APD 缓存命中数，以及 `fusion.json` 中的联合评分和高覆盖相机数。需要调整融合参数时，`acmmp_replay_fusion` 可复用已有地图。没有先验时，可用 `--config config/indoor_p1_apd_v5_accuracy.yaml` 运行实测加权融合，也可用 `--fusion-mode 0` 准备锚点。
 
 ## 使用稀疏轨迹自动选帧
 

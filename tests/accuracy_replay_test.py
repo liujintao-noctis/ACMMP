@@ -60,11 +60,12 @@ class AccuracyReplayTest(unittest.TestCase):
                 write_map(self.priors / f"{stem}_depth.dmb", 2.2)
                 write_map(self.priors / f"{stem}_conf.dmb", 1.)
 
-    def replay(self, name, *flags, error=None):
+    def replay(self, name, *flags, error=None, preset=True):
         output = self.root / name
+        config = ["--config", self.config] if preset else []
         result = subprocess.run(
             [REPLAY, "--input", self.root, "--maps", self.root, "--output", output,
-             "--config", self.config, *flags], capture_output=True, text=True
+             *config, *flags], capture_output=True, text=True
         )
         if error:
             self.assertNotEqual(result.returncode, 0)
@@ -77,18 +78,34 @@ class AccuracyReplayTest(unittest.TestCase):
         self.assertEqual(len(payload), int(summary["emitted"]) * 27)
         return summary, payload
 
+    def test_indoor_defaults_with_no_explicit_config(self):
+        summary, cloud = self.replay("implicit", "--priors", self.priors, preset=False)
+        self.assertEqual(summary["emitted"], 16)
+        self.assertEqual(summary["fusion_mode"], 1)
+        self.assertTrue(summary["joint_consistency"] and summary["subpixel_match"])
+        self.assertEqual(summary["prior_completion"], 0)
+        self.assertEqual(summary["prior_views"], 2)
+        self.assertAlmostEqual(summary["joint_prior_penalty"], .8)
+        self.assertAlmostEqual(summary["joint_weak_min_score"], .23)
+        self.assertEqual(summary["adaptive_joint_score"], 1)
+        self.assertAlmostEqual(summary["high_coverage_conflict_depth_ratio"], .005)
+        self.config = Path(__file__).resolve().parents[1] / "config/indoor_p1_apd_v5_accuracy.yaml"
+        explicit, same = self.replay("explicit", "--priors", self.priors)
+        self.assertEqual((summary, cloud), (explicit, same))
+        no_prior, measured = self.replay("measured")
+        self.assertEqual(no_prior["joint_prior_penalty"], 0)
+        self.assertEqual(no_prior["prior_views"], 0)
+        self.assertTrue(no_prior["adaptive_joint_score"] and no_prior["subpixel_match"])
+        self.assertEqual(measured, cloud)
+
     def test_cross_check_does_not_imply_prior_completion(self):
         base, cloud = self.replay("baseline")
-        self.assertNotIn("joint_prior_penalty", base)
+        self.assertEqual(base["joint_prior_penalty"], 0)
         self.assertEqual(base["emitted"], 16)
-        checked, _ = self.replay("checked", "--priors", self.priors, "--joint-prior-penalty", ".8")
+        checked, _ = self.replay("checked", "--priors", self.priors)
         self.assertEqual(checked["prior_completion"], 0)
         self.assertEqual(checked["emitted"], 0)
         self.assertAlmostEqual(checked["joint_prior_penalty"], .8)
-        self.config.write_text(self.config.read_text() +
-                               "  joint_prior_penalty: 0.8\n  prior_completion: false\n")
-        restored, payload = self.replay("override", "--joint-prior-penalty", "0")
-        self.assertEqual((restored, payload), (base, cloud))
         write_map(self.priors / "00000042_conf.dmb", 0.)
         for reverse in ("0", "1"):
             summary, payload = self.replay("reversed" + reverse, "--priors", self.priors,
@@ -97,47 +114,59 @@ class AccuracyReplayTest(unittest.TestCase):
             self.assertEqual(payload, cloud)
 
     def test_incomplete_or_invalid_priors_fail_before_output(self):
-        self.replay("legacy", "--priors", self.priors, error="missing or misaligned")
-        self.replay("missing", "--joint-prior-penalty", "1", error="requires --priors")
-        self.replay("bounds", "--joint-prior-penalty", "-1", error="joint_prior_penalty")
+        self.replay("completion", "--priors", self.priors, "--prior-completion", "1",
+                    error="missing or misaligned")
+        self.replay("missing", "--prior-completion", "1", error="requires --priors")
         (self.priors / "00000042_conf.dmb").unlink()
-        self.replay("bad", "--priors", self.priors, "--joint-prior-penalty", ".8",
-                    error="missing or misaligned priors for view 42")
+        self.replay("bad", "--priors", self.priors, error="missing or misaligned priors for view 42")
+        self.config.write_text(self.config.read_text() + "  joint_prior_penalty: -1\n")
+        self.replay("bounds", error="joint_prior_penalty")
 
     def test_two_cameras_do_not_change_the_joint_gate(self):
-        base, cloud = self.replay("legacy")
-        auto, adjusted = self.replay("auto", "--adaptive-joint-score", "1")
-        self.assertNotIn("adaptive_joint_score", base)
+        auto, cloud = self.replay("auto")
+        self.assertEqual(len(cloud), 16 * 27)
         self.assertEqual(auto["adaptive_joint_score"], 1)
         self.assertEqual(auto["joint_sample_eligible"], 0)
         self.assertEqual(auto["joint_sample_passed"], 0)
         self.assertEqual(auto["joint_sample_positions"], 0)
         self.assertEqual(auto["high_coverage_views"], 0)
         self.assertEqual(auto["joint_support_cap"], 1.)
-        self.assertEqual(adjusted, cloud)
-        self.replay("invalid", "--adaptive-joint-score", "2", error="flag must be 0 or 1")
+        self.config.write_text(self.config.read_text() + "  adaptive_joint_score: 2\n")
+        self.replay("bad-flag", error="adaptive_joint_score")
 
-    def test_reject_wrong_resolution_and_incompatible_flags(self):
-        self.replay("wrong-mode", "--joint-consistency", "0", "--adaptive-joint-score", "1",
-                    error="joint_consistency")
-        self.replay("missing-visibility", "--high-coverage-conflict-depth-ratio", ".008",
-                    error="visibility_conflicts")
+    def test_mode_zero_does_not_require_priors_or_sample_scores(self):
+        out, cloud = self.replay("anchors", "--fusion-mode", "0")
+        self.assertEqual(out["fusion_mode"], 0)
+        self.assertNotIn("joint_sample_positions", out)
+        self.assertNotIn("joint_prior_penalty", out)
+        self.assertEqual(out["emitted"], 16)
+        self.assertTrue(cloud)
+
+    def test_reject_wrong_resolution_and_check_inactive_gates(self):
+        weighted, _ = self.replay("independent", "--joint-consistency", "0")
+        self.assertEqual(weighted["adaptive_joint_score"], 0)
+        self.assertEqual(weighted["high_coverage_conflict_depth_ratio"], 0)
         write_map(self.priors / "00000007_depth.dmb", 2., side=5)
-        self.replay("wrong-grid", "--priors", self.priors, "--joint-prior-penalty", ".8",
-                    error="invalid prior map header or length")
+        self.replay("wrong-grid", "--priors", self.priors, error="invalid prior map header or length")
 
-    def test_coverage_overrides_require_an_ordered_depth_interval(self):
-        self.config.write_text(self.config.read_text() +
-                               "  visibility_conflicts: true\n  visibility_all_views: true\n"
-                               "  high_coverage_conflict_depth_ratio: 0.005\n")
+    def test_coverage_requires_visibility_and_an_ordered_depth_interval(self):
         original, cloud = self.replay("enabled")
         self.assertAlmostEqual(original["high_coverage_conflict_depth_ratio"], .005)
         self.assertEqual(original["high_coverage_views"], 0)
-        disabled, same = self.replay("disabled", "--high-coverage-conflict-depth-ratio", "0")
-        self.assertNotIn("high_coverage_conflict_depth_ratio", disabled)
+        disabled, same = self.replay("paired", "--visibility-all-views", "0")
+        self.assertEqual(disabled["high_coverage_conflict_depth_ratio"], 0)
         self.assertEqual(same, cloud)
-        self.replay("no-all-views", "--visibility-all-views", "0", error="visibility_all_views")
         self.replay("empty-range", "--free-space-ratio", ".005", error="free_space_ratio")
+
+    def test_reconstruction_validates_sourced_priors_before_creating_output(self):
+        binary = Path(REPLAY).with_name("acmmp_reconstruct")
+        (self.priors / "00000042_conf.dmb").unlink()
+        out = self.root / "reconstruction"
+        result = subprocess.run([binary, "--input", self.root, "--output", out,
+                                 "--priors", self.priors], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or misaligned priors for view 42", result.stderr)
+        self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

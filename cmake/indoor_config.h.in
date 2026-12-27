@@ -1,0 +1,5 @@
+#pragma once
+
+namespace acmmp::io {
+inline constexpr char kIndoorConfig[] = R"acmmp(@indoor_config@)acmmp";
+}  // namespace acmmp::io

@@ -68,12 +68,9 @@ std::string WorkloadKey(const Scene& scene, const Options& o,
     append(o.adaptive_propagation);
     append(o.spherical_refinement);
   }
-  if (performance.final_patchmatch_iterations || performance.final_geometric_iterations >= 0 ||
-      performance.compact_protected_apd_update || performance.cache_apd_references) {
+  if (performance.final_patchmatch_iterations || performance.final_geometric_iterations >= 0) {
     append(performance.final_patchmatch_iterations);
     append(performance.final_geometric_iterations + 1);
-    append(performance.compact_protected_apd_update);
-    append(performance.cache_apd_references);
   }
   for (size_t i = 0; i < refs.size(); ++i) {
     for (int level = 0; level < levels; ++level) {
@@ -439,7 +436,24 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
                        const AccuracyOptions& accuracy) {
   auto start = Clock::now();
   auto refs = ValidateScene(scene, o);
-  if (accuracy.joint_prior_penalty > 0.f) ValidateJointPriors(scene, o);
+  // An SDK caller may already supply aligned depth and confidence on every
+  // input view. Never index a native-size matching prior as a resized map.
+  if (o.fusion_mode == 1 && o.fusion.joint_consistency && accuracy.joint_prior_penalty > 0.f &&
+      o.fusion.priors.empty() &&
+      std::all_of(scene.views.begin(), scene.views.end(), [&](const View& v) {
+        const auto c = ScaleCamera(v.camera, o.max_image_size);
+        return v.prior.depth && v.prior.confidence && v.prior.width == c.width &&
+               v.prior.height == c.height;
+      })) {
+    o.fusion.priors.reserve(scene.views.size());
+    for (const auto& v : scene.views) o.fusion.priors.push_back(v.prior);
+  }
+  if (EffectiveAccuracy(o, accuracy).joint_prior_penalty > 0.f) ValidateJointPriors(scene, o);
+  if (std::none_of(scene.views.begin(), scene.views.end(),
+                   [](const View& view) { return view.prior.depth; }))
+    o.use_external_prior = false;
+  auto* report = dynamic_cast<ReportingSink*>(&sink);
+  if (report) report->apd = {};
   stats.views.resize(scene.views.size());
   int count = refs.size(), levels = 0, sources = 0, edge = 0;
   int min_sources = int(refs.front().size());
@@ -512,8 +526,6 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
       plan = plan_level(limits);
     }
     plan.update = update;
-    plan.update.compact_protected_apd_update = performance.compact_protected_apd_update;
-    plan.cache_apd_references = performance.cache_apd_references;
     if (!pool || stats.threads != plan.threads) {
       pool.reset();
       pool = std::make_unique<ThreadPool>(plan.threads);
@@ -544,6 +556,10 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
                     out->data[i].packed, out->data[i].cost);
       previous = std::move(out);
     }
+    if (report) {
+      report->apd.compact_update_launches += gpu->apd.compact_update_launches;
+      report->apd.reference_cache_hits += gpu->apd.reference_cache_hits;
+    }
     stats.levels.back().host_bytes += priors.Bytes();
     stats.levels.back().wall_ms = Ms(scale_start);
   }
@@ -552,7 +568,8 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
   stats.output_ms = Ms(start);
   auto before = stats.output_ms;
   start = Clock::now();
-  FuseDepthMaps(frames, previous->data, refs, o, *pool, sink, stats, cancel, accuracy);
+  FuseDepthMaps(frames, previous->data, refs, o, *pool, sink, stats, cancel, accuracy,
+                report ? &report->sample : nullptr);
   stats.fusion_ms = Ms(start) - (stats.output_ms - before);
   Cancelled(cancel);
 }

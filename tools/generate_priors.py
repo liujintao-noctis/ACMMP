@@ -26,8 +26,9 @@ falling back to robust high-confidence (cost < 0.08) master MVS anchors if absen
 --moge-version 2 requires a checkpoint with a normal head, e.g. moge-2-vitl-normal.
 --fast-local loads complete local checkpoints without initializing throwaway
 weights (PyTorch >= 2.1). It keeps the same model, views, sampling and alignment.
---reuse-da3-features caches the local image blocks of DA3-LARGE for overlapping
-four-view windows with stride two. All multi-view layers still see every view.
+Local da3_moge_fast uses four-view windows with stride two by default. Identical
+FP32 inputs to DA3-LARGE's local blocks are reused automatically. All multi-view
+layers still see every view.
 --moge-min-weak-fraction enables a preview trade-off in da3_moge_fast. Stronger
 views keep DA3 depth/confidence and derive normals directly from DA3 depth.
 """
@@ -831,7 +832,8 @@ class _LocalBlockCache:
             return
         x = inputs[0]
         # Run partial final windows and any other layout at the original batch size.
-        if x.ndim != 3 or x.size(0) != 4 or x.dtype != torch.float32:
+        if (not torch.is_tensor(x) or x.ndim != 3 or x.size(0) != 4
+                or x.dtype != torch.float32 or x.layout != torch.strided):
             self.tokens = self.output = None
             return
         # Match actual tokens, including positional embeddings and signed zeros.
@@ -857,7 +859,10 @@ class _LocalBlockCache:
             return result
 
 
-def _cache_da3_blocks(stack, model):
+def _cache_da3_blocks(stack, model, args):
+    if (args.mode != "da3_moge_fast" or not args.fast_local
+            or (args.chunk_size, args.stride) != (4, 2)):
+        return []
     backbone = getattr(getattr(model, "model", None), "backbone", None)
     encoder = getattr(backbone, "pretrained", None)
     blocks = getattr(encoder, "blocks", ())
@@ -865,7 +870,7 @@ def _cache_da3_blocks(stack, model):
     # and global attention in the validated DA3-LARGE architecture.
     if (getattr(backbone, "name", None) != "vitl" or getattr(encoder, "alt_start", None) != 8
             or getattr(encoder, "rope_start", None) != 8 or len(blocks) != 24):
-        raise ValueError("--reuse-da3-features requires the DA3-LARGE DINOv2 local prefix")
+        return []
     caches = []
     for index in range(encoder.alt_start):
         block = blocks[index]
@@ -1296,11 +1301,10 @@ def generate(views, sparse_future, args, pool, device):
         # for one complete chunk of network-sized predictions so that the
         # next forward pass need not wait on the first few disk writes.
         with ExitStack() as hooks:
-            caches = _cache_da3_blocks(hooks, model) if args.reuse_da3_features else []
+            caches = _cache_da3_blocks(hooks, model, args)
             for item in _bounded_map(pool, max(args.chunk_size, limit), post_da3, chunks):
                 deferred[item.stats["view_id"]] = item
-            if caches:
-                times["da3_reused_block_views"] = 2 * sum(cache.hits for cache in caches)
+            times["da3_reused_block_views"] = 2 * sum(cache.hits for cache in caches)
         del caches, model
         torch.cuda.empty_cache()
         samples = np.concatenate([item.samples for item in deferred.values()])
@@ -1359,16 +1363,14 @@ def parse_args(argv=None):
     ap.add_argument("--moge-version", choices=(1, 2), type=int, default=1)
     ap.add_argument("--fast-local", action="store_true",
                     help="Load local DA3 safetensors / MoGe .pt directly (PyTorch >= 2.1)")
-    ap.add_argument("--reuse-da3-features", action="store_true",
-                    help="Reuse identical local DA3-LARGE tokens (--fast-local, chunk 4, stride 2)")
     ap.add_argument("--align-windows", action="store_true",
                     help="Fit each DA3 window to scene anchors before robust overlap fusion")
     ap.add_argument("--also-save-da3-dir", type=Path)
     ap.add_argument("--colmap-dir", type=Path)
     ap.add_argument("--master-run", type=Path)
     ap.add_argument("--process-res", type=int, default=504)
-    ap.add_argument("--chunk-size", type=int, default=16)
-    ap.add_argument("--stride", type=int, default=12)
+    ap.add_argument("--chunk-size", type=int, help="DA3 window size (local fast 4, otherwise 16)")
+    ap.add_argument("--stride", type=int, help="DA3 window step (local fast 2, otherwise 12)")
     ap.add_argument("--align", choices=["scale", "affine", "local_affine"],
                     help="default local_affine for the two fast modes, otherwise affine")
     ap.add_argument("--local-grid", type=parse_grid, default=(4, 3), help="COLSxROWS, default 4x3")
@@ -1391,9 +1393,11 @@ def parse_args(argv=None):
         ap.error("--moge-min-weak-fraction must be in [0, 1]")
     if args.moge_min_weak_fraction and args.mode != "da3_moge_fast":
         ap.error("--moge-min-weak-fraction requires --mode da3_moge_fast")
-    if args.reuse_da3_features and (not args.fast_local or args.mode == "moge"
-                                    or (args.chunk_size, args.stride) != (4, 2)):
-        ap.error("--reuse-da3-features requires DA3, --fast-local, --chunk-size 4 and --stride 2")
+    local_fast = args.fast_local and args.mode == "da3_moge_fast"
+    if args.chunk_size is None:
+        args.chunk_size = 4 if local_fast else 16
+    if args.stride is None:
+        args.stride = 2 if local_fast else 12
     if args.fast_local:
         if args.mode != "moge" and not all((Path(args.da3_model) / name).is_file()
                                            for name in ("config.json", "model.safetensors")):
@@ -1459,8 +1463,6 @@ def make_report(args, stats, times):
                       moge_tokens=args.moge_tokens)
     if args.fast_local:
         report["fast_local"] = True
-    if args.reuse_da3_features:
-        report["reuse_da3_features"] = True
     if args.moge_min_weak_fraction:
         report.update(moge_min_weak_fraction=args.moge_min_weak_fraction,
                       moge_views=sum(s["normal_source"] == "moge" for s in stats))

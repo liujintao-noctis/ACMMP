@@ -256,14 +256,18 @@ class GeometryTest(unittest.TestCase):
 
 
 class LocalFeatureTest(unittest.TestCase):
-    def test_opt_in_requires_overlapping_local_windows(self):
-        self.assertFalse(options().reuse_da3_features)
-        for mode, args in (("da3", []), ("da3", ["--fast-local"]),
-                           ("moge", ["--fast-local", "--chunk-size", "4", "--stride", "2"])):
-            with self.assertRaises(SystemExit):
-                options(mode, "--reuse-da3-features", *args)
-        with ExitStack() as stack, self.assertRaisesRegex(ValueError, "DINOv2"):
-            gp._cache_da3_blocks(stack, SimpleNamespace(model=object()))
+    def test_local_fast_windows_are_automatic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("config.json", "model.safetensors", "moge.pt"):
+                (Path(tmp) / name).touch()
+            args = options("da3_moge_fast", "--fast-local", "--da3-model", tmp,
+                           "--moge-model", str(Path(tmp) / "moge.pt"))
+        self.assertEqual((args.chunk_size, args.stride), (4, 2))
+        with ExitStack() as stack:
+            self.assertEqual(gp._cache_da3_blocks(stack, SimpleNamespace(model=object()), args), [])
+        for mode in ("da3", "da3_moge", "da3_moge_fast", "da3_analytic"):
+            normal = options(mode)
+            self.assertEqual((normal.chunk_size, normal.stride), (16, 12))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
     def test_only_identical_local_tokens_can_be_reused(self):
@@ -284,9 +288,18 @@ class LocalFeatureTest(unittest.TestCase):
         model = SimpleNamespace(model=SimpleNamespace(backbone=backbone))
         x = torch.arange(48, dtype=torch.float32).reshape(8, 2, 3)
         x[4, 0, 0] = 0.
+        args = options("da3_moge_fast", "--chunk-size", "4", "--stride", "2")
+        args.fast_local = True
+        for key, value in [("stride", 3), ("chunk_size", 6), ("mode", "da3"),
+                           ("fast_local", False)]:
+            with patch.object(args, key, value), ExitStack() as stack:
+                self.assertEqual(gp._cache_da3_blocks(stack, model, args), [])
+        with patch.object(encoder, "rope_start", 4), ExitStack() as stack:
+            self.assertEqual(gp._cache_da3_blocks(stack, model, args), [])
         with torch.no_grad():
             with self.assertRaisesRegex(RuntimeError, "cancelled"), ExitStack() as stack:
-                caches = gp._cache_da3_blocks(stack, model)
+                caches = gp._cache_da3_blocks(stack, model, args)
+                self.assertEqual(len(caches), 8)
                 previous = blocks[0](x[:4], pos=None)
                 previous.zero_()  # Camera conditioning must not mutate the cache.
                 self.assertTrue(torch.equal(blocks[0](x[2:6]), 2 * x[2:6]))
@@ -297,6 +310,15 @@ class LocalFeatureTest(unittest.TestCase):
                 blocks[0](x[4:7])
                 self.assertEqual(blocks[0].batches, [4, 2, 4, 4, 4, 3])
                 self.assertEqual(caches[0].hits, 1)
+                for dtype in (torch.float16, torch.float64):
+                    blocks[2](x[:4].to(dtype))
+                    blocks[2](x[2:6].to(dtype))
+                blocks[2](x[:4])
+                blocks[2](x[2:6], attn_mask=torch.ones(1))
+                blocks[2](x[2:6])
+                blocks[2](x[4:7])
+                self.assertEqual(blocks[2].batches, [4, 4, 4, 4, 4, 4, 4, 3])
+                self.assertEqual(caches[2].hits, 0)
                 blocks[8](x[:4])
                 blocks[8](x[2:6])
                 self.assertEqual(blocks[8].batches, [4, 4])

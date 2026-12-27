@@ -1,30 +1,6 @@
-# ACMMP v4 密集点云实验
+# 多视角几何筛选与匹配参数
 
-v4 仍输出 `ACMMP_model.ply`。新增算法默认关闭。启用前先确定输入图像、相机、配对图和先验分辨率，分别记录先验、深度估计、融合、评测的时间。历史配置保留原有匹配策略，跨版本的 CUDA 浮点结果可能有差异。从 SDK 2.x 升级的应用需使用配套的 `View` 和 `Options` 头文件重新编译。
-
-## 选定配置
-
-核心版使用 DA3-LARGE-1.1 与 MoGe-1 ViT-L。DA3 按每块 4 帧、步长 2 运行，先独立对齐再融合。匹配开启中心补采和自适应扩展，保留原局部精修。融合至少需要参考相机与一台源相机，所有相机参加低纹理冲突检查。稳健版使用相同深度图，增加亚像素采样、表面距离约束、稳健位置估计和空间去重。
-
-以下示例中的 `SCENE` 为已有场景，`COLMAP_DIR` 为对应的稀疏模型，`OUT` 为独立的新实验目录，`BIN` 指向安装后的可执行程序目录。需要先配置模型代码和权重路径。没有稀疏模型时可改用 `--master-run` 指向同场景的原版深度和代价缓存。先验生成独立于 C++ YAML，必须保留对应参数。
-
-```bash
-python3 tools/generate_priors.py --scene "$SCENE" --out "$OUT/priors" \
-  --mode da3_moge_fast --align local_affine --align-windows --local-grid 4x3 \
-  --process-res 504 --chunk-size 4 --stride 2 --max-edge 1600 \
-  --da3-model "$DA3_LARGE" --da3-repo "$DA3_REPO" \
-  --moge-model "$MOGE_V1" --moge-repo "$MOGE_REPO" --moge-version 1 \
-  --moge-max-edge 640 --moge-tokens 512 --colmap-dir "$COLMAP_DIR"
-
-"$BIN/acmmp_reconstruct" --input "$SCENE" --output "$OUT/core" \
-  --config config/indoor_p1_apd_v4_core.yaml --priors "$OUT/priors" \
-  --max-size 1600 --save-cost 1 --host-memory-mb 6144 --gpu-memory-mb 6144
-
-"$BIN/acmmp_replay_fusion" --input "$SCENE" --maps "$OUT/core" --output "$OUT/robust" \
-  --config config/indoor_p1_apd_v4_fusion.yaml --cpu-threads 6 --host-memory-mb 6144
-```
-
-调整长边时同时修改 `--max-edge` 和 `--max-size`。3200 像素的稳健融合重放可以将主机内存预算改为 12288 MiB。共享设备上按本机约定设置缓存与 GPU 互斥锁。独立去重的外部排序可能需要较大的临时文件，优先使用 SDK 的 `scratch_directory`，未指定时使用 `TMPDIR`，两者都未设置时使用系统临时目录。指定的目录不可写会报错。
+室内 APD 重建使用 [V5 统一入口](ACMMP_v5.md)。以下记录沿用的几何约束、采样方式与先验输入约定。历史配置迁移见[参数迁移说明](ACMMP_v4_speed.md)。
 
 ## 多视角几何筛选
 
@@ -32,13 +8,13 @@ python3 tools/generate_priors.py --scene "$SCENE" --out "$OUT/priors" \
 
 | 字段 | 默认值 | 用途 |
 |---|---:|---|
-| `joint_consistency` | false | 对通过基础几何门限的不同源相机取联合得分均值 |
-| `joint_normal_deg` | 10 | 法向夹角须小于该值，也须满足原有法向门限 |
-| `joint_min_score` | 0.30 | 普通区域均值须高于该值 |
-| `joint_weak_min_score` | 0.45 | 弱纹理区域均值须高于该值 |
+| `joint_consistency` | true | 对通过基础几何门限的不同源相机取联合得分均值 |
+| `joint_normal_deg` | 15 | 法向夹角须小于该值，也须满足原有法向门限 |
+| `joint_min_score` | 0.17 | 普通区域均值须高于该值 |
+| `joint_weak_min_score` | 0.23 | 弱纹理区域均值须高于该值 |
 | `reliability_max_var` | 16 | 原始图像 3×3 灰度方差低于该值视为弱纹理，灰度范围 0 至 255 |
-| `visibility_conflicts` | false | 检查弱纹理点是否侵入配对相机已观测的自由空间 |
-| `visibility_all_views` | false | 在冲突检查已打开时，允许额外相机否决弱纹理候选。非配对相机不增加支持票数 |
+| `visibility_conflicts` | true | 检查弱纹理点是否侵入配对相机已观测的自由空间 |
+| `visibility_all_views` | true | 在冲突检查已打开时，允许额外相机否决弱纹理候选。非配对相机不增加支持票数 |
 | `conflict_depth_ratio` | 0.01 | 投影深度小于源观测深度的 99% 时记为冲突候选 |
 | `strong_conflict_views` | 2 | 达到该数目的有纹理冲突时拒绝 |
 | `weak_conflict_views` | 4 | 达到该数目的更低代价弱纹理冲突时拒绝 |

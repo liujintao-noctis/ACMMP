@@ -113,8 +113,8 @@ __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, P
   const Lens* cameras = src->cameras;
   const cudaTextureObject_t* images = src->images;
   const cudaTextureObject_t* depths = src->depths;
+  static_assert(!CompactProtected || (CachedGray && UseExtPrior && ApdTaps == 9 && Capacity == 8));
   if constexpr (Extended && CompactProtected) {
-    static_assert(CachedGray && UseExtPrior && ApdTaps == 9 && Capacity == 8);
     // Every lane scores the same camera slots many times. Stage just this
     // view's inputs, using the tile load's barrier before their first read.
     __shared__ Lens local_cameras[Capacity + 1];

@@ -19,7 +19,7 @@ struct Rig : ResultSink {
     uint8_t edge = 0;
   };
   Options o;
-  AccuracyOptions accuracy;
+  AccuracyOptions accuracy{0.f, false, 0.f};
   JointScoreSample sample;
   std::vector<Frame> frames;
   std::vector<Maps> maps;
@@ -33,6 +33,14 @@ struct Rig : ResultSink {
   explicit Rig(int sources, int width = 1, int height = 1)
       : frames(sources + 1), maps(sources + 1), priors(sources + 1), refs(sources + 1) {
     o.fusion_mode = 1;
+    // Isolate each predicate below. Tests for the complete indoor defaults
+    // explicitly use a fresh FusionOptions and AccuracyOptions.
+    auto& fusion = o.fusion;
+    fusion.subpixel_match = fusion.joint_consistency = false;
+    fusion.visibility_conflicts = fusion.visibility_all_views = false;
+    fusion.joint_min_score = .30f;
+    fusion.joint_weak_min_score = .45f;
+    fusion.joint_normal_deg = 10.f;
     for (int i = 0; i <= sources; ++i) {
       auto& f = frames[i];
       f.lens = {{100, 0, 0, 0, 100, 0, 0, 0, 1},
@@ -85,6 +93,29 @@ struct Rig : ResultSink {
     return points.size();
   }
 };
+
+TEST(FusionAccuracy, IndoorDefaultsUseMeasuredScoresWithOrWithoutPriors) {
+  Rig r(1);
+  r.refs[1].clear();
+  r.o.min_consistent_views = 1;
+  r.o.fusion = {};
+  r.accuracy = {};
+  EXPECT_TRUE(r.o.fusion.joint_consistency && r.o.fusion.subpixel_match);
+  EXPECT_FLOAT_EQ(r.o.fusion.joint_weak_min_score, .23f);
+  EXPECT_TRUE(r.o.fusion.visibility_all_views && r.o.fusion.visibility_conflicts);
+  EXPECT_TRUE(r.accuracy.adaptive_joint_score);
+  EXPECT_FLOAT_EQ(r.accuracy.joint_prior_penalty, .8f);
+  EXPECT_FLOAT_EQ(r.accuracy.high_coverage_conflict_depth_ratio, .005f);
+  r.Set(1, 2.012f);  // exp(-1.2) clears .23, but not .23 * 1.8.
+  EXPECT_EQ(r.Run(), 1u);
+  EXPECT_EQ(r.sample.high_coverage.size(), r.frames.size());
+  r.AttachPriors();
+  for (auto& p : r.priors) p.depth = 2.2f;
+  EXPECT_EQ(r.Run(), 0u);
+  r.o.fusion_mode = 0;
+  EXPECT_EQ(r.Run(), 1u);
+  EXPECT_TRUE(r.sample.high_coverage.empty());
+}
 
 TEST(FusionAccuracy, AdaptiveScoreOnlyHelpsIndependentMultiCameraSupport) {
   Rig r(3, 16, 16);
@@ -339,7 +370,7 @@ TEST(FusionAccuracy, RequiresOnlyAlignedDepthAndConfidence) {
   Rig r(2);
   r.o.fusion.joint_consistency = true;
   r.accuracy.joint_prior_penalty = .8f;
-  EXPECT_THROW(r.Run(), Status);
+  EXPECT_EQ(r.Run(), 1u);  // No supplied prior, so no penalty.
   r.AttachPriors();
   auto& p = r.o.fusion.priors[1];
   p.normal = nullptr;
@@ -590,7 +621,7 @@ TEST(FusionV4, WeakConflictsRequireBetterEvidence) {
   EXPECT_EQ(r.Run(), 1u);
 }
 
-TEST(FusionV4, DisabledByDefaultAndValidatedFromYaml) {
+TEST(FusionV4, ExplicitJointThresholdsAreValidatedFromYaml) {
   Rig r(2);
   auto& f = r.o.fusion;
   EXPECT_FALSE(f.joint_consistency || f.visibility_conflicts);
@@ -598,7 +629,8 @@ TEST(FusionV4, DisabledByDefaultAndValidatedFromYaml) {
       "%YAML:1.0\n---\nfusion:\n  joint_consistency: true\n  joint_min_score: 0.22\n"
       "  visibility_conflicts: true\n  strong_conflict_views: 3\n  conflict_depth_ratio: 0.015\n",
       cv::FileStorage::READ | cv::FileStorage::MEMORY);
-  io::ReadFusionConfig(config["fusion"], f);
+  AccuracyOptions accuracy;
+  io::ReadFusionConfig(config["fusion"], f, accuracy);
   EXPECT_TRUE(f.joint_consistency && f.visibility_conflicts);
   EXPECT_EQ(f.strong_conflict_views, 3);
   EXPECT_FLOAT_EQ(f.joint_min_score, .22f);
@@ -1147,7 +1179,8 @@ TEST(FusionV3, PriorCompletionAndDecoupledRecoveryRespectMeasurements) {
 
 TEST(FusionV3, DefaultsAndSharedYamlReader) {
   Options::FusionOptions f;
-  EXPECT_FALSE(f.subpixel_match || f.robust_3d_fusion || f.decouple_support_dedup);
+  EXPECT_TRUE(f.subpixel_match);
+  EXPECT_FALSE(f.robust_3d_fusion || f.decouple_support_dedup);
   EXPECT_EQ(f.max_plane_dist_ratio, 0.f);
   EXPECT_EQ(f.max_plane_dist_m, 0.f);
   EXPECT_EQ(f.weak_tex_max_var, 0.f);
@@ -1159,7 +1192,8 @@ TEST(FusionV3, DefaultsAndSharedYamlReader) {
       "  max_plane_dist_ratio: 0.005\n  max_plane_dist_m: 0.015\n  weak_tex_max_var: 16.0\n"
       "  dedup_cell_scale: 1.5\n  dedup_normal_deg: 28.0\n  edge_min_consistent_views: 4\n",
       cv::FileStorage::READ | cv::FileStorage::MEMORY);
-  io::ReadFusionConfig(config["fusion"], f);
+  AccuracyOptions accuracy;
+  io::ReadFusionConfig(config["fusion"], f, accuracy);
   EXPECT_TRUE(f.subpixel_match && f.robust_3d_fusion && f.decouple_support_dedup);
   EXPECT_FLOAT_EQ(f.max_plane_dist_ratio, .005f);
   EXPECT_FLOAT_EQ(f.max_plane_dist_m, .015f);
@@ -1169,7 +1203,7 @@ TEST(FusionV3, DefaultsAndSharedYamlReader) {
   EXPECT_EQ(f.edge_min_consistent_views, 4);
   cv::FileStorage invalid("%YAML:1.0\n---\nfusion:\n  robust_3d_fusion: 2\n",
                           cv::FileStorage::READ | cv::FileStorage::MEMORY);
-  EXPECT_THROW(io::ReadFusionConfig(invalid["fusion"], f), std::invalid_argument);
+  EXPECT_THROW(io::ReadFusionConfig(invalid["fusion"], f, accuracy), std::invalid_argument);
 }
 
 TEST(FusionV3, ModeZeroIgnoresAllRefinements) {

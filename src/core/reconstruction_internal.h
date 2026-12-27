@@ -47,6 +47,7 @@ void ValidateCameraAndImage(const Camera&, const ImageView&, uint32_t view_id,
 Neighbors ValidateScene(const Scene&, const Options&);
 void ValidateOptions(const Options&);
 void ValidateAccuracyOptions(const Options&, const AccuracyOptions&);
+AccuracyOptions EffectiveAccuracy(const Options&, AccuracyOptions);
 void ValidateJointPriors(const Scene&, const Options&);
 Camera ScaleCamera(Camera cam, int edge);
 Lens ToLens(const Camera& cam);
@@ -64,6 +65,12 @@ struct JointScoreSample {
   size_t positions = 0, eligible = 0, passed = 0;
   float support_cap = 1.f;
   std::vector<uint8_t> high_coverage;
+};
+// CLI diagnostics travel with the sink for this run. Keep the public
+// Statistics layout and ResultSink vtable unchanged for SDK 3.0 clients.
+struct ReportingSink : ResultSink {
+  ApdStatistics apd;
+  JointScoreSample sample;
 };
 // SDK 3.0 replay binaries link the original fusion entry point directly.
 void FuseDepthMaps(const std::vector<Frame>&, const std::vector<Maps>&, const Neighbors&,

@@ -13,21 +13,23 @@ namespace acmmp::detail {
 void ValidateAccuracyOptions(const Options& o, const AccuracyOptions& a) {
   if (!(a.joint_prior_penalty >= 0.f && a.joint_prior_penalty <= 2.f))
     throw Status{Error::kInvalidArgument, "joint_prior_penalty must be in [0, 2]", "initialize"};
+  const auto& f = o.fusion;
+  const bool visibility =
+      o.fusion_mode == 1 && f.joint_consistency && f.visibility_conflicts && f.visibility_all_views;
   if (!(a.high_coverage_conflict_depth_ratio >= 0.f &&
-        a.high_coverage_conflict_depth_ratio < o.free_space_ratio))
+        a.high_coverage_conflict_depth_ratio < (visibility ? o.free_space_ratio : 1.f)))
     throw Status{Error::kInvalidArgument,
                  "high_coverage_conflict_depth_ratio must be in [0, free_space_ratio)",
                  "initialize"};
-  if (a.high_coverage_conflict_depth_ratio > 0.f &&
-      (!o.fusion.visibility_conflicts || !o.fusion.visibility_all_views))
-    throw Status{Error::kInvalidArgument,
-                 "high_coverage_conflict_depth_ratio requires visibility_conflicts and "
-                 "visibility_all_views",
-                 "initialize"};
-  if (a.Enabled() && (o.fusion_mode != 1 || !o.fusion.joint_consistency))
-    throw Status{Error::kInvalidArgument,
-                 "joint score adjustments require fusion_mode 1 and joint_consistency",
-                 "initialize"};
+}
+
+AccuracyOptions EffectiveAccuracy(const Options& o, AccuracyOptions a) {
+  if (o.fusion_mode != 1 || !o.fusion.joint_consistency) return {0.f, false, 0.f};
+  // Missing priors only affect the prior term. Sampling uses measured maps.
+  if (o.fusion.priors.empty()) a.joint_prior_penalty = 0.f;
+  if (!o.fusion.visibility_conflicts || !o.fusion.visibility_all_views)
+    a.high_coverage_conflict_depth_ratio = 0.f;
+  return a;
 }
 
 // Check the final map size before scheduling any GPU work.

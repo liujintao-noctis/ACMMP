@@ -877,7 +877,7 @@ JointScoreSample SampleJointScores(const std::vector<Frame>& frames, const std::
   if (frames.empty()) return result;
   result.high_coverage.resize(frames.size());
   o.fusion.subpixel_match = false;
-  const AccuracyOptions off;
+  const AccuracyOptions off{0.f, false, 0.f};
   const JointScoreSample unadjusted;
   const FusionPass raw{frames, maps, centers, o, FusionStage::kStandard, off, unadjusted};
   constexpr size_t kSampleBudget = 16384;
@@ -1372,8 +1372,9 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
 void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& maps,
                    const Neighbors& refs, const Options& o, ThreadPool& pool, ResultSink& sink,
                    Statistics& stats, const std::atomic<bool>& cancel,
-                   const AccuracyOptions& accuracy, JointScoreSample* sample) {
-  ValidateAccuracyOptions(o, accuracy);
+                   const AccuracyOptions& requested, JointScoreSample* sample) {
+  ValidateAccuracyOptions(o, requested);
+  const auto accuracy = EffectiveAccuracy(o, requested);
   std::vector<XYZ> cam_centers(frames.size());
   for (size_t i = 0; i < frames.size(); ++i) cam_centers[i] = CameraCenterWorld(frames[i].lens);
   std::vector<Point> batch;
@@ -1393,8 +1394,7 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
   for (const auto& list : refs)
     if (list.size() >= kMaxObservations)
       throw Status{Error::kInvalidArgument, "too many fusion sources", "fusion"};
-  if (weighted &&
-      (options.prior_completion || accuracy.joint_prior_penalty > 0.f || !options.priors.empty())) {
+  if (weighted && (options.prior_completion || !options.priors.empty())) {
     if (options.priors.size() != frames.size())
       throw Status{Error::kInvalidArgument, "wrong fusion prior count", "fusion"};
     for (size_t i = 0; i < frames.size(); ++i) {

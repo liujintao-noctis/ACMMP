@@ -177,9 +177,9 @@ acmmp::Status Build(const acmmp::SparseScene& input, acmmp::ResultSink& sink,
 
 ### 融合
 
-保留同一输入目录和重建产生的 views.csv、深度及法线 DMB。acmmp_replay_fusion 验证尺寸、内外参以及编号，存在 input_pairs.txt 时还核对邻图 ID 和顺序。旧缓存需由调用方核实邻图来源。默认使用原始 F0，可通过 `--fusion-mode 1` 启用[加权融合](ACMMP_v4.md)。每个候选深度在邻图中取样再投回参考图，默认至少 2 张未占用的邻图同时满足回投误差小于 2 像素、相对深度差小于 1%。使用 --config 可更改这三项门槛。离线回放与在线重建共用同一个 CPU 函数。
+保留同一输入目录和重建产生的 views.csv、深度及法线 DMB。acmmp_replay_fusion 验证尺寸、内外参以及编号，存在 input_pairs.txt 时还核对邻图 ID 和顺序。旧缓存需由调用方核实邻图来源。未指定配置或先验时默认使用 F0。提供 `--priors` 且省略 `--config` 时，重建和回放均采用[室内 V5 配置](ACMMP_v5.md)，只需一张配对源图通过联合检查。每个候选深度在邻图中取样再投回参考图。通用 F0 默认至少 2 张未占用的邻图同时满足回投误差小于 2 像素、相对深度差小于 1%。使用 --config 可更改这三项门槛。离线回放与在线重建共用同一个 CPU 函数。
 
-回放不需要指定阶段。旧版显式选择 0 的配置仍可读取，其他编号会明确报错。回放按 views.csv 的相机与编号核对输入，并在有 input_pairs.txt 时核对邻图 ID 和顺序。fusion.json 记录几何门槛、非零深度和输出点数。回放会加载整批缓存，若超出主机预算，按实际可用内存调整 --host-memory-mb。
+回放命令无需指定阶段。旧 YAML 中的阶段字段只接受 0。回放按 views.csv 的相机与编号核对输入，并在有 input_pairs.txt 时核对邻图 ID 和顺序。重建和回放的 `fusion.json` 记录几何门槛、非零深度、输出点数和实际评分参数。回放会加载整批缓存，若超出主机预算，按实际可用内存调整 --host-memory-mb。
 
 ### 逐层调度与性能复核
 

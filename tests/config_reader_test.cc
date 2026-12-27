@@ -39,79 +39,61 @@ TEST(Config, NumericAndBool) {
   EXPECT_THROW(acmmp::io::ReadConfigValue(file.root(), "threads", enabled), std::invalid_argument);
 }
 
-TEST(Config, AccuracyPresetKeepsTheV4PyramidAndMatchingConfiguration) {
+TEST(Config, EmbeddedAndInstalledIndoorPresetSelectTheSameV5Pipeline) {
   namespace fs = std::filesystem;
   const auto dir = fs::path(__FILE__).parent_path().parent_path() / "config";
-  const auto core = dir / "indoor_p1_apd_v4_core.yaml";
-  const auto accuracy = dir / "indoor_p1_apd_v5_accuracy.yaml";
-  cv::FileStorage v4(core.string(), cv::FileStorage::READ);
-  cv::FileStorage v5(accuracy.string(), cv::FileStorage::READ);
-  ASSERT_TRUE(v4.isOpened() && v5.isOpened());
-  for (const std::string section : {"runtime", "reconstruction", "output"}) {
-    ASSERT_EQ(v4[section].size(), v5[section].size());
-    for (auto field : v4[section]) {
-      SCOPED_TRACE(section + "." + field.name());
-      const auto other = v5[section][field.name()];
-      ASSERT_EQ(field.type(), other.type());
-      if (field.isString())
-        EXPECT_EQ(field.string(), other.string());
-      else
-        EXPECT_EQ(field.real(), other.real());
-    }
-  }
-  for (const auto& path : {core, accuracy}) {
-    const bool enabled = path == accuracy;
-    acmmp::Options options;
+  for (const auto& path : {fs::path{}, dir / "indoor_p1_apd_v5_accuracy.yaml"}) {
+    SCOPED_TRACE(path.string());
+    acmmp::Options o;
     acmmp::PerformanceOptions performance;
-    acmmp::AccuracyOptions a;
+    acmmp::AccuracyOptions a{0.f, false, 0.f};
     acmmp::io::OutputOptions output;
-    acmmp::io::LoadPatchMatchConfig(path, options, output, &performance, &a);
-    EXPECT_FLOAT_EQ(a.joint_prior_penalty, enabled ? .8f : 0.f);
-    EXPECT_EQ(a.adaptive_joint_score, enabled);
-    EXPECT_FLOAT_EQ(a.high_coverage_conflict_depth_ratio, enabled ? .005f : 0.f);
-    EXPECT_FLOAT_EQ(options.fusion.joint_weak_min_score, enabled ? .23f : .22f);
-    EXPECT_EQ(options.fusion.subpixel_match, enabled);
-    EXPECT_TRUE(options.fusion.visibility_all_views);
-    EXPECT_FALSE(options.fusion.decouple_support_dedup);
-    EXPECT_FALSE(options.fusion.prior_completion);
-    EXPECT_FALSE(options.external_prior_completion);
-    auto status = acmmp::Reconstructor().Initialize(options, performance, a);
-    EXPECT_TRUE(bool(status)) << status.message;
+    o.fusion.joint_consistency = o.fusion.subpixel_match = false;
+    o.fusion.joint_weak_min_score = 0.f;
+    acmmp::io::LoadPatchMatchConfig(path, o, output, performance, a);
+    EXPECT_EQ(o.max_image_size, 1600);
+    EXPECT_EQ(o.patchmatch_iterations, 2);
+    EXPECT_EQ(o.geometric_iterations, 2);
+    EXPECT_EQ(performance.final_patchmatch_iterations, 0);
+    EXPECT_EQ(performance.final_geometric_iterations, -1);
+    EXPECT_EQ(o.apd_taps, 9);
+    EXPECT_EQ(o.apd_num_anchors, 6);
+    EXPECT_TRUE(o.external_prior_diffuse && o.external_prior_skip_delaunay);
+    EXPECT_TRUE(acmmp::detail::SupportsCompactUpdate(o, 6, 1));
+    EXPECT_TRUE(output.save_depth && output.save_normal && output.save_cost &&
+                output.save_point_cloud);
+    EXPECT_FLOAT_EQ(a.joint_prior_penalty, .8f);
+    EXPECT_TRUE(a.adaptive_joint_score);
+    EXPECT_FLOAT_EQ(a.high_coverage_conflict_depth_ratio, .005f);
+    EXPECT_EQ(o.fusion_mode, 1);
+    EXPECT_EQ(o.min_consistent_views, 1);
+    EXPECT_FLOAT_EQ(o.free_space_ratio, .04f);
+    EXPECT_FLOAT_EQ(o.fusion.joint_weak_min_score, .23f);
+    EXPECT_TRUE(o.fusion.joint_consistency && o.fusion.subpixel_match);
+    EXPECT_TRUE(o.fusion.visibility_conflicts && o.fusion.visibility_all_views);
+    EXPECT_FALSE(o.fusion.decouple_support_dedup || o.fusion.prior_completion ||
+                 o.external_prior_completion);
+    EXPECT_TRUE(bool(acmmp::Reconstructor().Initialize(o, performance, a)));
   }
 }
 
-TEST(Config, ShippedIndoorPresetsInitializeAndFastOnlyEnablesCaching) {
+TEST(Config, ShippedPresetsInitializeWithOneIndoorApdEntry) {
   namespace fs = std::filesystem;
   const auto dir = fs::path(__FILE__).parent_path().parent_path() / "config";
+  size_t apd = 0;
   for (const auto& entry : fs::directory_iterator(dir)) {
     const auto& path = entry.path();
-    if (path.extension() != ".yaml" || path.filename().string().rfind("indoor_", 0) != 0) continue;
+    if (path.extension() != ".yaml") continue;
     SCOPED_TRACE(path.string());
-    acmmp::Options options;
+    acmmp::Options o;
     acmmp::PerformanceOptions performance;
     acmmp::AccuracyOptions accuracy;
     acmmp::io::OutputOptions output;
-    acmmp::io::LoadPatchMatchConfig(path, options, output, &performance, &accuracy);
-    auto status = acmmp::Reconstructor().Initialize(options, performance, accuracy);
+    acmmp::io::LoadPatchMatchConfig(path, o, output, performance, accuracy);
+    apd += o.external_prior_apd;
+    auto status = acmmp::Reconstructor().Initialize(o, performance, accuracy);
     EXPECT_TRUE(bool(status)) << status.message;
   }
-  cv::FileStorage core((dir / "indoor_p1_apd_v4_core.yaml").string(), cv::FileStorage::READ);
-  cv::FileStorage fast((dir / "indoor_p1_apd_v4_fast.yaml").string(), cv::FileStorage::READ);
-  ASSERT_TRUE(core.isOpened() && fast.isOpened());
-  bool cache = false;
-  acmmp::io::ReadConfigValue(fast["reconstruction"], "cache_apd_references", cache);
-  EXPECT_TRUE(cache);
-  for (const std::string section : {"runtime", "reconstruction", "fusion", "output"}) {
-    ASSERT_EQ(fast[section].size(), core[section].size() + (section == "reconstruction"));
-    for (auto field : core[section]) {
-      SCOPED_TRACE(section + "." + field.name());
-      auto actual = fast[section][field.name()];
-      ASSERT_EQ(actual.type(), field.type());
-      if (field.isString())
-        EXPECT_EQ(actual.string(), field.string());
-      else
-        EXPECT_EQ(actual.real(), field.real());
-    }
-  }
+  EXPECT_EQ(apd, 1u);
 }
 }  // namespace

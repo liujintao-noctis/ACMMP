@@ -19,6 +19,8 @@ class Reconstructor {
   ~Reconstructor();
   Reconstructor(const Reconstructor&) = delete;
   Reconstructor& operator=(const Reconstructor&) = delete;
+  // All overloads use the same indoor fusion defaults in mode 1. Mode 0
+  // does not apply joint scoring. The third overload customizes the score.
   Status Initialize(const Options& options);
   Status Initialize(const Options& options, const PerformanceOptions& performance);
   Status Initialize(const Options& options, const PerformanceOptions& performance,

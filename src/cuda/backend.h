@@ -113,8 +113,13 @@ struct Device {
 };
 Device Probe(int device);
 size_t FreeDeviceMemory();
+struct ApdStatistics {
+  uint64_t compact_update_launches = 0;
+  uint64_t reference_cache_hits = 0;
+};
 class Backend {
  public:
+  ApdStatistics apd;
   virtual ~Backend() = default;
   virtual void Submit(int slot, Job job) = 0;
   virtual bool Complete(int slot, float* packed, float* cost) = 0;

@@ -1,52 +1,41 @@
-# 室内 v5 无损加速
+# V5 自动加速与校验
 
-沿用 `indoor_p1_apd_v4_fast.yaml`。两个可选开关分别控制先验特征复用和 CUDA 特化。对照时，保留相同的相机、配对、稀疏锚点、模型权重、分辨率、随机种子和所有迭代。深度、法向、代价和点云全部写出。
+先按[室内重建](ACMMP_v5.md#运行)生成先验并执行一次重建。先验特征复用、紧致更新核和 APD 分层引用缓存都由实际输入和设备条件决定，重建无需额外提速参数。
 
-## 运行
+## 运行证据
 
-下面以 DA3-LARGE-1.1、第一代 MoGe、COLMAP 锚点和 1600 像素长边为例。使用两个新的输出目录。1200 像素输入可将 `EDGE` 设置为 1200。使用已有 MVS 锚点时，把 `--colmap-dir "$COLMAP"` 换成 `--master-run "$ANCHORS"`，两次使用同一套锚点。
+| 文件与字段 | 数值含义 |
+|---|---|
+| `prior_report.json` 的 `da3_reused_block_views` | DA3 各局部块实际复用的视图数之和。每次命中两个视图。短序列或没有相同输入时可以为零 |
+| `stats.json` 的 `compact_apd_update_launches` | 实际启动的紧致更新核数。每个符合条件的任务每次迭代各启动红、黑两个半步 |
+| `stats.json` 的 `apd_reference_cache_hits` | 已构建的层级引用被后续任务复用的次数。单个流私有缓冲区的复用不计入此值 |
+| `fusion.json` 的 `joint_sample_eligible`、`joint_support_cap` 和 `high_coverage_views` | 合格评分样本数、多源支持上限和达到单票复核条件的相机数 |
 
-```bash
-EDGE=1600
-python3 install/share/acmmp/tools/generate_priors.py \
-  --scene "$SCENE" --out "$PRIORS" --colmap-dir "$COLMAP" \
-  --mode da3_moge_fast --align local_affine --align-windows --local-grid 4x3 \
-  --da3-repo "$DA3_REPO" --da3-model "$DA3_MODEL" \
-  --moge-repo "$MOGE_REPO" --moge-model "$MOGE_MODEL" --moge-version 1 \
-  --max-edge "$EDGE" --process-res 504 --chunk-size 4 --stride 2 \
-  --moge-max-edge 640 --moge-tokens 512 --fast-local --reuse-da3-features
+### 先验
 
-install/bin/acmmp_reconstruct --input "$SCENE" --priors "$PRIORS" --output "$OUTPUT" \
-  --config install/share/acmmp/config/indoor_p1_apd_v4_fast.yaml --max-size "$EDGE" \
-  --host-memory-mb 6144 --gpu-memory-mb 6144 --compact-protected-apd-update 1
-```
+本地 `da3_moge_fast` 使用 `--fast-local` 读取 DA3 的 `config.json`、`model.safetensors` 和 MoGe 检查点。需要支持直接载入权重的 PyTorch（2.1 及以上）。DA3 加载完毕后，MoGe 在 CPU 上导入和装载，与 DA3 推理重叠。
 
-## 开关、适用范围和回退
+四帧窗口、步长二且模型符合 DA3-LARGE 的 DINOv2 结构时，只缓存前八个独立图像块。在推理模式下逐块比较 FP32 输入的位模式，包括位置嵌入和带符号的零。仅在重叠两帧完全相同时复用。短尾窗、非 FP32、额外位置或掩码都按完整输入计算，清除该块的旧缓存。相机条件、多视图注意力、深度头和逐窗对齐始终处理整个窗口。缓存随场景释放，峰值显存见 `peak_allocated_mib`。
 
-| 项目 | 启用条件 | 保持的计算与边界 |
-|---|---|---|
-| 复用 DA3 局部特征 | `--reuse-da3-features`，本地 DA3-LARGE DINOv2，四帧窗口、步长二 | 只处理前八个独立图像块。逐块核对 FP32 输入的位模式，重叠的两帧完全相同时复用缓存。相机条件、多视图注意力、深度头和逐窗口对齐仍收到完整窗口 |
-| 缓存相机并展开采样 | `--compact-protected-apd-update 1` 或 `PerformanceOptions::compact_protected_apd_update = true` | 扩展路径限定 SM61、256 线程、共享参考图、九点 APD、收敛保护、十字采样和自适应传播同时开启，关闭球面精修。最多八张源图，逐视图区分先验是否存在和 Delaunay 轮次 |
-| 先验后处理 | 自动 | 分块计算仿射网格和重叠区域，保持原插值端点、权重和归约顺序。在 `da3_moge_fast --fast-local` 下，MoGe 的 CPU 导入和装载与 DA3 推理重叠 |
-| CPU 融合 | 自动，重建和回放共用 | 按行紧凑存放候选。已占用观测仍参与必要的自由空间和可见性判断。按原光栅顺序提交，源观测被取走后重新评分。全视图否决使用原始测量射线 |
+### CUDA
 
-去掉 `--reuse-da3-features` 即可恢复整窗推理。短尾窗、非 FP32 输入或带额外位置、掩码的块始终执行原计算。缓存按场景释放，命中数记在 `prior_report.json` 的 `da3_reused_block_views`，以“块数 × 复用视图数”计。该模式需要额外显存，实际峰值见 `peak_allocated_mib`。
+- 扩展紧致核要求 SM61、256 线程、共享参考图、11×11 步长二的窗口、九点 APD 和收敛保护。中心十字采样与自适应传播同时启用，球面精修关闭。每个任务还必须有外部先验、源图不超过 8 张且不处于 Delaunay 轮次。
+- 普通九点 APD 在无十字采样和无扩展传播时有独立的紧致特化。两类特化都检查实际共享内存、线程块和驻留能力。其他采样模式、源图数量和硬件使用适用的通用内核。不会通过减少迭代换取加速。
+- 在有几何轮的九点或十三点 APD 中，每层先预留工作区、纹理和安全余量，再按预算缓存能容纳的参考视图。只缓存不变的先验、统计量和锚点。容量不足的视图使用各流的工作区。当前平面、代价和随机数状态不跨视图复用。
 
-CUDA 开关默认关闭，显式传 0 可覆盖 YAML。未满足扩展特化条件时，仍按原路径执行。原先的非扩展特化保持独立。两条路径均保留红黑半步的完整快照、41 个中心采样点和原始伪随机数序列。只对 6×6 采样的坐标乘加固定取整顺序，防止展开循环改变投影。
+### 融合
+
+每行紧凑保存有效观测。按光栅顺序提交时重新检查占用，若源观测数发生变化则重新评分。先应用多源倍率，再按两个纹理门限的较小值预筛。可见性预筛按每个相机实际可用的最小冲突比例保留可能否决的射线。
 
 ## 逐文件回归
 
-使用基线提交 `6f4703f` 和待验提交分别编译安装。两侧均使用 v4 速度配置和 `--fast-local`。基线省略 `--reuse-da3-features` 和 `--compact-protected-apd-update 1`。先验和重建分别独立运行，再从待验源码目录执行下列命令。
+固定模型、场景、分辨率、配对、先验、采样、种子与迭代。相同融合配置的两个独立输出目录可按下列命令比对。
 
 ```bash
-python3 tests/compare_lossless.py "$BASE_OUTPUT" "$OUTPUT" \
-  --reference-priors "$BASE_PRIORS" --candidate-priors "$PRIORS" > comparison.json
+python3 tests/compare_lossless.py "$REFERENCE" "$OUTPUT" \
+  --reference-priors "$REFERENCE_PRIORS" --candidate-priors "$PRIORS" > comparison.json
 ```
 
-脚本按配对表核对每帧尺寸和 DMB 文件长度，对每份先验、边缘图、重建地图、相机表、配对表及二进制点云计算 SHA-256。缺失或多余的地图、错误的尺寸、任何字节差异都会返回非零退出码。仅重放已有先验时可同时省略两个先验目录。计时和机器信息随运行变化，单独保留。
+脚本校验 DMB 尺寸和长度，对先验、边缘图、地图、相机表、配对表和点云分别计算 SHA-256。缺失、多余或字节不同均会失败。使用同一份先验时可同时省略两个先验目录。只有点云的历史回放目录应单独比对点云哈希及评测指标。
 
-匹配墙钟时间取 `levels.csv` 各层 `wall_ms` 之和减去 `stats.json` 的 `pyramid_ms`。融合和输出分别取 `fusion_ms` 和 `output_ms`。端到端时间取先验与重建两个进程的墙钟之和。双流事件可能互相覆盖，不能直接加总。跨显卡、工具链或模型版本时，请重新核对文件。
-
-## 复用同一批地图评估精度
-
-完成 v4 逐文件校验后，保留 `PRIORS`，将 `MAPS` 指向 `OUTPUT`，按 [v5 精度配置](ACMMP_v5.md#从已有深度图开始)回放到新目录。回放沿用紧凑观测和投影预筛，按自适应倍率评分，并为高覆盖相机保留单票否决所需的射线。此时点云会变化，分别比较准确率、完整率和 F1。回放耗时单列，避免重复计算先验和匹配耗时。
+匹配时间取 `levels.csv` 各层 `wall_ms` 之和减 `stats.json` 的 `pyramid_ms`。融合和写出分别取 `fusion_ms`、`output_ms`。重建进程墙钟包含场景读取和收尾，端到端时间再计入先验进程墙钟。多流事件可能重叠，不能相加作为墙钟时间。
