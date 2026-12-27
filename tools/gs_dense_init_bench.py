@@ -535,8 +535,10 @@ def render_gsplat(means, quats, scales, opacity, colors, view, background,
     if primitive == "2dgs":
         # v1.5.3 returns world normals. depth_mode controls the normal-from-depth
         # helper, not the last channel of RGB+ED. Use the explicit median output.
+        # Unpacked RGB+ED concatenates [C, N, 1] depths. Supply the single
+        # camera dimension explicitly (gsplat 1.5.3 does not broadcast RGB).
         out, alpha, normal, _, _, median, _ = gsplat.rasterization_2dgs(
-            colors=colors, depth_mode=depth_mode, **args)
+            colors=colors[None], depth_mode=depth_mode, **args)
         z = median[0, ..., 0] if depth_mode == "median" else out[0, ..., -1]
         normal = normal[0]
     else:
