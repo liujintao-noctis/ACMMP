@@ -22,19 +22,27 @@ class ResultCollector final : public ResultSink {
 class Reconstructor::Impl {
  public:
   Options options;
+  PerformanceOptions performance;
   bool initialized = false;
   std::mutex mutex;
   std::atomic<bool> cancel{false};
 };
 Reconstructor::Reconstructor() : impl_(std::make_unique<Impl>()) {}
 Reconstructor::~Reconstructor() = default;
-Status Reconstructor::Initialize(const Options& o) {
+Status Reconstructor::Initialize(const Options& o) { return Initialize(o, {}); }
+Status Reconstructor::Initialize(const Options& o, const PerformanceOptions& performance) {
   std::unique_lock<std::mutex> lock(impl_->mutex, std::try_to_lock);
   if (!lock) return {Error::kBusy, "reconstruction running", "initialize"};
   impl_->initialized = false;
   return detail::InvokeSdk("initialize", [&] {
     detail::ValidateOptions(o);
+    if (performance.final_patchmatch_iterations < 0 ||
+        performance.final_patchmatch_iterations > 1000 ||
+        performance.final_geometric_iterations < -1 ||
+        performance.final_geometric_iterations > 1000)
+      throw Status{Error::kInvalidArgument, "invalid final iteration budget", "initialize"};
     impl_->options = o;
+    impl_->performance = performance;
     impl_->initialized = true;
   });
 }
@@ -46,7 +54,8 @@ Status Reconstructor::Reconstruct(const Scene& scene, ResultSink& sink, Statisti
   impl_->cancel = false;
   auto start = detail::Clock::now();
   auto s = detail::InvokeSdk("pipeline", [&] {
-    detail::RunReconstruction(scene, impl_->options, sink, stats, impl_->cancel);
+    detail::RunReconstruction(scene, impl_->options, sink, stats, impl_->cancel,
+                              impl_->performance);
   });
   stats.total_ms = detail::Ms(start);
   return s;

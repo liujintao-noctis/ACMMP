@@ -41,11 +41,22 @@ struct Camera {
   std::array<double, 16> T_cw{};
   double depth_min = 0, depth_max = 0;
 };
+// Optional per-view aligned geometric prior (camera Z depth > 0, camera-frame unit normal xyz,
+// confidence in [0, 1], optional edge mask > 0 on depth discontinuities).
+// Caller owns buffers through the end of Reconstruct. Dimensions must match View::image.
+struct PriorView {
+  const float* depth = nullptr;
+  const float* normal = nullptr;
+  const float* confidence = nullptr;
+  const uint8_t* edge = nullptr;
+  uint32_t width = 0, height = 0;
+};
 struct View {
   uint32_t view_id = 0;
   Camera camera;
   ImageView image;
   std::vector<uint32_t> source_view_ids;
+  PriorView prior{};
 };
 struct Scene {
   // Input order determines geometric update order. IDs need not be contiguous.
@@ -71,6 +82,115 @@ struct Options {
   uint32_t random_seed = 42;
   int min_consistent_views = 2;
   float max_reprojection_error_px = 2, max_relative_depth_error = .01f;
+  // P0 optional upgrades (defaults preserve master 2.1.1 / F0 behavior).
+  bool edge_aware_planar_prior = false;
+  float planar_max_normal_angle_deg = 45.f;
+  float planar_max_plane_residual_rel = 0.08f;
+  float planar_max_edge_grad = 40.f;
+  bool low_light_clahe = false;
+  float low_light_clahe_clip = 2.0f;
+  int fusion_mode = 0;  // 0 = F0 baseline, 1 = weighted avg + normal check + free-space rejection
+  float max_normal_angle_deg = 25.f;
+  int min_free_space_violations = 2;
+  float free_space_ratio = 0.05f;
+  // P1 optional external prior options (no-op unless View::prior is provided).
+  bool use_external_prior = false;
+  bool external_prior_edge_mask = true;
+  bool external_prior_completion = false;
+  bool external_prior_skip_delaunay = true;
+  float external_prior_weight = 0.65f;
+  float external_prior_low_tex_var = 16.f;
+  float external_prior_cost_thresh = 0.35f;
+  float external_prior_depth_sigma_rel = 0.06f;
+  float external_prior_angle_sigma_deg = 12.f;
+  float external_prior_depth_edge_rel = 0.08f;
+  float external_prior_completion_conf = 0.70f;
+  // Weak-texture-gated Adaptive Patch Deformation (APD-MVS, MIT-licensed idea) with prior guidance.
+  bool external_prior_apd = false;
+  int apd_max_radius = 48;
+  int apd_num_anchors = 4;
+  float apd_strong_var = 45.f;
+  float apd_center_weight = 0.25f;
+  float apd_plane_rel = 0.04f;
+  // 25 preserves the original APD path. 9 and 13 enable verified, soft-gated anchors.
+  int apd_taps = 25;
+  float apd_trigger_cost = 0.18f;       // Minimum center NCC cost for compact APD.
+  float apd_min_conf = 0.35f;           // Minimum prior confidence of a donor.
+  bool external_prior_diffuse = false;  // Edge-locked plane proposals after the photo pass.
+
+  // Optional weighted fusion (mode 1) refinements. View counts exclude the reference.
+  struct FusionOptions {
+    float min_view_cos = 0.f;        // Zero disables incidence filtering.
+    float max_depth_grad_rel = 0.f;  // Zero disables the strict-pass edge guard.
+    int edge_min_consistent_views = 3;
+    float edge_max_cost = 0.25f;
+    float high_cost_thresh = 0.f;  // Zero disables cost-adaptive support.
+    int high_cost_min_views = 3;
+    // Zero preserves the original absolute + support-count free-space rule.
+    float max_free_space_violation_ratio = 0.f;
+    float weak_tex_max_rel_depth_error = 0.f;  // Zero disables relaxed fusion.
+    float weak_tex_max_normal_angle_deg = 15.f;
+    int weak_tex_min_views = 3;
+    bool prior_completion = false;
+    float prior_min_conf = 0.40f;
+    float prior_max_rel_depth_error = 0.015f;
+    float prior_max_normal_angle_deg = 12.f;
+    int prior_min_views = 2;
+    // Optional borrowed priors in frame order, aligned to the final depth maps.
+    // Camera-space normals, confidence and edges are required for completion.
+    std::vector<PriorView> priors;
+
+    // Optional refinements for fusion_mode == 1. Distances use the input scale.
+    bool subpixel_match = false;
+    float max_plane_dist_ratio = 0.f;  // Fraction of predicted source Z. Zero disables this cap.
+    float max_plane_dist_m = 0.f;      // Only set for metric scenes. Both caps apply if enabled.
+    float weak_tex_max_var = 0.f;      // 3x3 grayscale variance, [0,255] intensity units squared.
+    bool robust_3d_fusion = false;
+    bool decouple_support_dedup = false;
+    float dedup_cell_scale = 0.f;   // Radius in pixel footprints. Zero selects one footprint.
+    float dedup_normal_deg = 35.f;  // Only merge surfaces with more closely aligned normals.
+
+    // Optional v4 checks for weighted MVS fusion. The score is the arithmetic
+    // mean over surviving source cameras, never over the reference itself.
+    bool joint_consistency = false;
+    float joint_normal_deg = 10.f;
+    float joint_min_score = 0.30f;
+    float joint_weak_min_score = 0.45f;
+    float reliability_max_var = 16.f;  // 3x3 gray variance for both v4 checks.
+    bool visibility_conflicts = false;
+    bool visibility_all_views = false;  // Include non-paired cameras for conflict checks only.
+    float conflict_depth_ratio = 0.01f;
+    int strong_conflict_views = 2;
+    int weak_conflict_views = 4;
+  } fusion{};
+
+  // Protect converged planes by default for compact APD. Set the second flag as
+  // well to opt into the same policy with legacy 25-tap APD or without APD.
+  bool ext_protect_converged = true;
+  bool ext_protect_legacy = false;
+
+  // With an 11x11 stride-two stencil add the center and four axial taps.
+  bool center_cross = false;
+  // Extend unpromising support sectors on the frozen photometric cost map.
+  bool adaptive_propagation = false;
+  // Tangent-space normal proposals and a source-pixel based depth interval.
+  bool spherical_refinement = false;
+};
+
+// The one-argument Initialize uses these defaults. View and Options grew
+// in SDK 3.0. Rebuild 2.x clients against the matching headers and library.
+struct PerformanceOptions {
+  // Only the finest pyramid level. Zero inherits patchmatch_iterations.
+  // Geometry can be disabled explicitly, so -1 is its inheritance sentinel.
+  int final_patchmatch_iterations = 0;
+  int final_geometric_iterations = -1;
+  // Still deliver camera metadata to OnDepth but omit all three sample arrays.
+  bool depth_metadata_only = false;
+  // Reduce loop unrolling for protected, shared-memory 9-tap APD updates
+  // outside Delaunay passes (standard non-extended path, <=8 sources).
+  bool compact_protected_apd_update = false;
+  // Reuse immutable priors, patch statistics and anchors within each level.
+  bool cache_apd_references = false;
 };
 
 struct ViewStatistics {

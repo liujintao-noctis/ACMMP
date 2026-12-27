@@ -6,20 +6,49 @@
 #include <map>
 #include <opencv2/imgproc.hpp>
 #include <sstream>
+#include <type_traits>
 
 #include "core/reconstruction_internal.h"
 #include "io/config_reader.h"
 #include "io/scene_io.h"
+#include "patchmatch/apd_config.h"
 
 namespace {
 namespace fs = std::filesystem;
 using namespace acmmp;
 
 struct ReplayOptions {
-  fs::path input, maps, output;
+  fs::path input, maps, output, priors;
   Options options;
   bool reverse = false;
 };
+
+bool UsesFusionV4(const Options& o) {
+  return o.fusion_mode == 1 && (o.fusion.joint_consistency || o.fusion.visibility_conflicts);
+}
+
+bool UsesFusionV3(const Options& o) {
+  const auto& f = o.fusion;
+  return o.fusion_mode == 1 &&
+         (f.subpixel_match || f.max_plane_dist_ratio > 0 || f.max_plane_dist_m > 0 ||
+          f.weak_tex_max_var > 0 || f.robust_3d_fusion || f.decouple_support_dedup ||
+          f.dedup_cell_scale > 0 ||
+          (f.dedup_normal_deg > 0 &&
+           f.dedup_normal_deg != Options::FusionOptions{}.dedup_normal_deg));
+}
+
+bool UsesFusionV2(const Options& o) {
+  const auto& f = o.fusion;
+  return o.fusion_mode == 1 && (f.min_view_cos > 0 || f.max_depth_grad_rel > 0 ||
+                                f.high_cost_thresh > 0 || f.max_free_space_violation_ratio > 0 ||
+                                f.weak_tex_max_rel_depth_error > o.max_relative_depth_error ||
+                                f.prior_completion || UsesFusionV3(o) || UsesFusionV4(o));
+}
+
+std::string Flag(std::string field) {
+  std::replace(field.begin(), field.end(), '_', '-');
+  return "--" + field;
+}
 
 ReplayOptions ParseArguments(int argc, char** argv) {
   ReplayOptions run;
@@ -36,9 +65,17 @@ ReplayOptions ParseArguments(int argc, char** argv) {
   run.input = take("--input");
   run.maps = take("--maps");
   run.output = take("--output");
+  auto& f = run.options.fusion;
+  if (args.count("--priors")) {
+    run.priors = take("--priors");
+    f.prior_completion = true;
+  }
   if (args.count("--config")) {
     io::OutputOptions unused;
-    io::LoadReconstructionConfig(take("--config"), run.options, unused);
+    auto path = take("--config");
+    io::LoadReconstructionConfig(path, run.options, unused);
+    cv::FileStorage file(path, cv::FileStorage::READ);
+    io::ReadFusionConfig(file["fusion"], f);
   }
   if (args.count("--stage") && io::ParseInteger(take("--stage")) != 0)
     throw std::invalid_argument("only the original fusion stage (0) is supported");
@@ -47,12 +84,68 @@ ReplayOptions ParseArguments(int argc, char** argv) {
   if (args.count("--host-memory-mb"))
     run.options.host_memory_budget_mb = io::ParseInteger(take("--host-memory-mb"));
   if (args.count("--reverse")) run.reverse = io::ParseFlag(take("--reverse"));
+  if (args.count("--fusion-mode"))
+    run.options.fusion_mode = io::ParseInteger(take("--fusion-mode"));
+  if (args.count("--max-normal-angle"))
+    run.options.max_normal_angle_deg = io::ParseFloat(take("--max-normal-angle"));
+  if (args.count("--free-space-violations"))
+    run.options.min_free_space_violations = io::ParseInteger(take("--free-space-violations"));
+  else if (args.count("--min-free-space-violations"))
+    run.options.min_free_space_violations = io::ParseInteger(take("--min-free-space-violations"));
+  if (args.count("--free-space-ratio"))
+    run.options.free_space_ratio = io::ParseFloat(take("--free-space-ratio"));
+  if (args.count("--min-consistent-views"))
+    run.options.min_consistent_views = io::ParseInteger(take("--min-consistent-views"));
+  if (args.count("--max-relative-depth-error"))
+    run.options.max_relative_depth_error = io::ParseFloat(take("--max-relative-depth-error"));
+  if (args.count("--max-reprojection-error-px"))
+    run.options.max_reprojection_error_px = io::ParseFloat(take("--max-reprojection-error-px"));
+  io::FusionFields(f, [&](const char* key, auto& field) {
+    auto flag = Flag(key);
+    if (!args.count(flag)) return;
+    using T = std::decay_t<decltype(field)>;
+    if constexpr (std::is_same_v<T, int>)
+      field = io::ParseInteger(take(flag));
+    else if constexpr (std::is_same_v<T, bool>)
+      field = io::ParseFlag(take(flag));
+    else
+      field = io::ParseFloat(take(flag));
+  });
   if (!args.empty()) throw std::invalid_argument(args.begin()->first);
   detail::ValidateOptions(run.options);
+  if (run.options.fusion_mode == 1 && f.prior_completion && run.priors.empty())
+    throw std::invalid_argument("verified prior completion requires --priors DIR");
   if (!run.options.cpu_threads) run.options.cpu_threads = 4;
   run.options.cpu_threads =
       std::min(run.options.cpu_threads, int(std::max(1u, std::thread::hardware_concurrency())));
   return run;
+}
+
+// LoadScene can downsample full-resolution priors using the same pixel centers and
+// conservative edge footprints as reconstruction. Derive its cap from the cache,
+// even when replay uses a different config. ValidateCachedCameras checks each row.
+int CachedMaxEdge(const fs::path& dir, size_t budget) {
+  std::ifstream file(dir / "views.csv");
+  std::string line;
+  std::getline(file, line);
+  int edge = 0;
+  size_t pixels = 0;
+  while (std::getline(file, line)) {
+    std::replace(line.begin(), line.end(), ',', ' ');
+    std::istringstream row(line);
+    uint32_t id;
+    int w, h;
+    if (!(row >> id >> w >> h) || w <= 0 || h <= 0)
+      throw std::runtime_error("invalid cached dimensions");
+    // At least 23 bytes per RGB + packed MVS + depth pixel and 21 for
+    // depth/normal/confidence/edge. Reject oversized scenes before loading priors.
+    if (size_t(w) * h > budget / 44 - pixels)
+      throw Status{Error::kResource, "map replay exceeds host memory budget", "prepare"};
+    pixels += size_t(w) * h;
+    edge = std::max({edge, w, h});
+  }
+  if (!edge) throw std::runtime_error("missing or empty views.csv");
+  return edge;
 }
 
 cv::Mat ReadCachedMap(const fs::path& path, const Camera& cam, uint32_t channels) {
@@ -98,19 +191,35 @@ void ValidateCachedCameras(const fs::path& dir, Scene& scene) {
   if (std::getline(file, line)) throw std::runtime_error("extra views.csv entries");
 }
 
-void WriteFusionSummary(const fs::path& dir, const Options& o, const Statistics& stats) {
+void WriteFusionSummary(const fs::path& dir, const Options& o, const Statistics& stats,
+                        size_t cost_views) {
   cv::FileStorage file((dir / "fusion.json").string(), cv::FileStorage::WRITE);
   if (!file.isOpened()) throw std::runtime_error("cannot write fusion report");
-  file << "min_consistent_views" << o.min_consistent_views << "max_reprojection_error_px"
-       << o.max_reprojection_error_px << "max_relative_depth_error" << o.max_relative_depth_error
-       << "input_valid" << double(stats.valid_pixels) << "emitted" << double(stats.points);
+  file << "fusion_mode" << o.fusion_mode << "max_normal_angle_deg" << o.max_normal_angle_deg
+       << "min_free_space_violations" << o.min_free_space_violations << "free_space_ratio"
+       << o.free_space_ratio << "min_consistent_views" << o.min_consistent_views
+       << "max_reprojection_error_px" << o.max_reprojection_error_px << "max_relative_depth_error"
+       << o.max_relative_depth_error << "input_valid" << double(stats.valid_pixels) << "emitted"
+       << double(stats.points);
+  if (!UsesFusionV2(o)) return;
+  file << "cost_views" << int(cost_views) << "prior_views" << int(o.fusion.priors.size());
+  io::FusionFields(
+      o.fusion, [&](const char* key, auto value) { file << key << value; }, UsesFusionV3(o),
+      UsesFusionV4(o));
 }
 
 void ReplayFusion(const ReplayOptions& run) {
   using namespace detail;
   auto start = Clock::now();
-  const auto& o = run.options;
-  auto input = io::LoadScene(run.input, o.cpu_threads);
+  auto o = run.options;
+  const bool load_priors = o.fusion_mode == 1 && o.fusion.prior_completion;
+  const bool edge_only = o.fusion_mode == 1 && !run.priors.empty() && !load_priors &&
+                         (o.fusion.subpixel_match || o.fusion.max_depth_grad_rel > 0 ||
+                          o.fusion.weak_tex_max_rel_depth_error > o.max_relative_depth_error);
+  const size_t budget = size_t(o.host_memory_budget_mb) * 1024 * 1024;
+  auto input = load_priors ? io::LoadScene(run.input, o.cpu_threads, run.priors,
+                                           CachedMaxEdge(run.maps, budget))
+                           : io::LoadScene(run.input, o.cpu_threads);
   // Old caches predate the pair manifest. When present, compare the effective graph.
   if (fs::exists(run.maps / "input_pairs.txt")) {
     auto cached = io::ReadViewPairs(run.maps / "input_pairs.txt");
@@ -133,22 +242,41 @@ void ReplayFusion(const ReplayOptions& run) {
       for (int& j : list) j = int(refs.size()) - 1 - j;
   }
   const auto& views = input.scene.views;
-  // Peak map loading includes worker-local normal copies; the later reduction uses
-  // an occupancy mask, one PLY batch and the resident depth, normal and color.
-  size_t pixels = 0, input_bytes = 0, largest = 0, max_sources = 0, max_width = 0;
+  if (edge_only) {
+    input.prior_edges.resize(views.size());
+    o.fusion.priors.resize(views.size());
+  }
+  // Peak map loading includes worker-local normal copies. Independent
+  // fusion accounts for its candidate runs and grid after loading the maps.
+  size_t pixels = 0, input_bytes = 0, largest = 0, strip_bytes = 0;
+  size_t worker_bytes = 0;
   for (const auto& v : views) {
+    if (load_priors) {
+      const auto& p = v.prior;
+      if (!p.edge || p.width != v.camera.width || p.height != v.camera.height || !p.depth ||
+          !p.normal || !p.confidence)
+        throw std::runtime_error("missing or misaligned priors for view " +
+                                 std::to_string(v.view_id));
+      o.fusion.priors.push_back(p);
+    }
     auto n = size_t(v.camera.width) * v.camera.height;
     largest = std::max(largest, n);
-    max_width = std::max(max_width, size_t(v.camera.width));
-    max_sources = std::max(max_sources, v.source_view_ids.size());
+    if (edge_only)
+      worker_bytes = std::max(worker_bytes, size_t(v.image.width) * v.image.height);
+    const auto strip = PlanFusionStrip(o, v.camera.width, v.camera.height, v.source_view_ids.size());
+    strip_bytes = std::max(strip_bytes, strip.bytes);
     input_bytes += size_t(v.image.stride) * v.image.height;
     pixels += n;
   }
-  size_t load_bytes = input_bytes + 12 * largest * std::min(views.size(), size_t(o.cpu_threads));
-  size_t reduce_bytes =
-      pixels + 65536 * (sizeof(Point) + 27) + 32 * max_sources * sizeof(int) * max_width;
-  size_t required = pixels * 23 + std::max(load_bytes, reduce_bytes);
-  if (required > size_t(o.host_memory_budget_mb) * 1024 * 1024)
+  worker_bytes = std::max(worker_bytes, 12 * largest);
+  size_t load_bytes = input_bytes + worker_bytes * std::min(views.size(), size_t(o.cpu_threads));
+  size_t reduce_bytes = pixels + 65536 * (sizeof(Point) + 27) + strip_bytes;
+  // All weighted modes can load a cost plane, including the basic weighted average.
+  size_t map_bytes = pixels * (23 + (load_priors ? 21 : int(edge_only)) +
+                               (o.fusion_mode == 1 ? sizeof(float) : 0));
+  if (o.fusion_mode == 1 && o.fusion.decouple_support_dedup)
+    reduce_bytes = 65536 * (sizeof(Point) + 27) + (1u << 20);
+  if (map_bytes + std::max(load_bytes, reduce_bytes) > budget)
     throw Status{Error::kResource, "map replay exceeds host memory budget", "prepare"};
   std::vector<Frame> frames(views.size());
   std::vector<Maps> maps(views.size());
@@ -163,11 +291,20 @@ void ReplayFusion(const ReplayOptions& run) {
     cv::resize(input.pixels[i], f.color, {f.lens.width, f.lens.height});
     input.pixels[i].release();
     std::ostringstream name;
-    name << "2333_" << std::setw(8) << std::setfill('0') << v.view_id;
-    auto dir = run.maps / name.str();
+    name << std::setw(8) << std::setfill('0') << v.view_id;
+    if (edge_only) {
+      auto& mask = input.prior_edges[i];
+      mask = io::ReadPriorEdge(run.priors / (name.str() + "_edge.png"),
+                               {int(v.image.width), int(v.image.height)}, f.color.size());
+      o.fusion.priors[i] = {nullptr,        nullptr,        nullptr, mask.ptr<uint8_t>(),
+                            v.camera.width, v.camera.height};
+    }
+    auto dir = run.maps / ("2333_" + name.str());
     auto& m = maps[i];
     m.depth = ReadCachedMap(dir / "depths_geom.dmb", v.camera, 1);
     auto normals = ReadCachedMap(dir / "normals.dmb", v.camera, 3);
+    if (o.fusion_mode == 1 && fs::is_regular_file(dir / "costs.dmb"))
+      m.cost = ReadCachedMap(dir / "costs.dmb", v.camera, 1);
     m.packed.create(m.depth.size(), CV_32FC4);
     for (size_t q = 0; q < m.depth.total(); ++q) {
       float z = m.depth.ptr<float>()[q];
@@ -177,7 +314,9 @@ void ReplayFusion(const ReplayOptions& run) {
     }
   });
   io::ReconstructionWriter writer(run.output, {false, false, false, true});
+  size_t cost_views = 0;
   for (size_t i = 0; i < views.size(); ++i) {
+    cost_views += !maps[i].cost.empty();
     stats.pixels += maps[i].depth.total();
     stats.valid_pixels += cv::countNonZero(maps[i].depth);
     DepthMap row;
@@ -185,6 +324,10 @@ void ReplayFusion(const ReplayOptions& run) {
     row.camera = frames[i].camera;
     Check(writer.OnDepth(row));
   }
+  if (o.fusion_mode == 1 && (o.fusion.high_cost_thresh > 0 || o.fusion.max_depth_grad_rel > 0) &&
+      cost_views < views.size())
+    std::cerr << "Cost maps available for " << cost_views << "/" << views.size()
+              << " views. Skipping cost gates where unavailable.\n";
   stats.prepare_ms = Ms(start);
   std::atomic<bool> cancel{false};
   auto t = Clock::now();
@@ -192,8 +335,13 @@ void ReplayFusion(const ReplayOptions& run) {
   stats.fusion_ms = Ms(t) - stats.output_ms;
   stats.total_ms = Ms(start);
   writer.Finish(stats);
-  WriteFusionSummary(run.output, o, stats);
-  std::cout << "F0 points=" << stats.points << " fusion_ms=" << stats.fusion_ms
+  WriteFusionSummary(run.output, o, stats, cost_views);
+  std::cout << (UsesFusionV4(o)      ? "Weighted v4"
+                : UsesFusionV3(o)    ? "Weighted v3"
+                : UsesFusionV2(o)    ? "Weighted v2"
+                : o.fusion_mode == 1 ? "Weighted"
+                                     : "F0")
+            << " points=" << stats.points << " fusion_ms=" << stats.fusion_ms
             << " total_ms=" << stats.total_ms << "\n";
 }
 }  // namespace
@@ -201,7 +349,23 @@ void ReplayFusion(const ReplayOptions& run) {
 int main(int argc, char** argv) {
   if (argc == 1 || std::string(argv[1]) == "--help") {
     std::cout << "acmmp_replay_fusion --input DIR --maps DIR --output NEW_DIR "
-                 "[--cpu-threads N] [--host-memory-mb MB] [--config YAML] [--reverse 1]\n";
+                 "[--cpu-threads N] [--host-memory-mb MB] [--config YAML] [--reverse 1] "
+                 "[--fusion-mode 0|1] [--max-normal-angle DEG] [--free-space-violations N] "
+                 "[--free-space-ratio F] [--min-consistent-views N] "
+                 "[--max-relative-depth-error F] [--max-reprojection-error-px F]\n"
+                 "Weighted fusion only: [--priors DIR] enables verified completion unless "
+                 "prior_completion is disabled in the config or on the command line. "
+                 "Use --prior-completion 0 for edge masks only.\n"
+                 "View counts exclude the reference. Zero disables min-view-cos, "
+                 "max-depth-grad-rel, high-cost-thresh, max-free-space-violation-ratio "
+                 "and weak-tex-max-rel-depth-error.\n"
+                 "Use 0/1 for switches. Plane limits use source depth ratio and/or meters "
+                 "(metric scenes only). Zero disables each cap and the variance gate.\n"
+                 "Decoupled dedup uses one pixel footprint when --dedup-cell-scale is zero.\n";
+    Options defaults;
+    io::FusionFields(defaults.fusion, [](const char* key, auto value) {
+      std::cout << "  " << Flag(key) << " (default " << value << ")\n";
+    });
     return argc == 1 ? 1 : 0;
   }
   try {

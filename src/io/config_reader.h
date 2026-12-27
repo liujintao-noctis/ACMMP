@@ -22,6 +22,18 @@ inline bool ParseFlag(const std::string& text) {
   if (text == "0") return false;
   throw std::invalid_argument("flag must be 0 or 1: " + text);
 }
+inline float ParseFloat(const std::string& text) {
+  size_t end = 0;
+  float value;
+  try {
+    value = std::stof(text, &end);
+  } catch (const std::logic_error&) {
+    throw std::invalid_argument("invalid float: " + text);
+  }
+  if (end != text.size() || !std::isfinite(value))
+    throw std::invalid_argument("invalid float: " + text);
+  return value;
+}
 
 template <typename Field>
 void ReadConfigValue(cv::FileNode root, const char* key, Field& field) {

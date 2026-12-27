@@ -54,32 +54,51 @@ struct Workspace {
   Event begin, inputs, upsampled, kernels, done;
   Allocation<Inputs> device;
   Allocation<Inputs, true> host;
-  Allocation<float4> plane, snapshot, prior, reference;
+  Allocation<float4> plane, snapshot, prior, reference, ext_prior, ext_meta;
   Allocation<float> cost, previous, snapshot_cost;
   Allocation<UniformState> rng;
   Allocation<unsigned> mask, selected;
+  Allocation<short2> apd_anchors;
   Allocation<float, true> transfers;
   std::vector<Texture*> leases;
   size_t pixels = 0, view_index = 0;
+  bool has_ext = false, has_apd = false;
+  int reference_level = -1;
+  uint32_t reference_id = 0;
   Pass pass{};
-  explicit Workspace(size_t n, int views)
+  explicit Workspace(size_t n, int views, bool use_ext, bool use_apd, int apd_k)
       : device(1),
         host(1),
         plane(n),
         snapshot(n),
         prior(n),
         reference(n),
+        ext_prior(use_ext ? n : 1),
+        ext_meta(use_ext ? n : 1),
         cost(n),
         previous(n),
         snapshot_cost(n),
         rng(n),
         mask(n),
         selected(n),
-        transfers(n * (10 + 2 * views)) {}
+        apd_anchors(use_ext && use_apd ? n * size_t(apd_k) : 1),
+        transfers(n * ((use_ext ? 18 : 10) + 2 * views)),
+        has_ext(use_ext),
+        has_apd(use_ext && use_apd) {}
   ~Workspace() { cudaStreamSynchronize(stream.id); }
   Buffers buffers() {
-    return {plane.ptr,         snapshot.ptr, prior.ptr,    cost.ptr, previous.ptr,
-            snapshot_cost.ptr, rng.ptr,      selected.ptr, mask.ptr};
+    return {plane.ptr,
+            snapshot.ptr,
+            prior.ptr,
+            has_ext ? ext_prior.ptr : nullptr,
+            has_ext ? ext_meta.ptr : nullptr,
+            cost.ptr,
+            previous.ptr,
+            snapshot_cost.ptr,
+            rng.ptr,
+            selected.ptr,
+            mask.ptr,
+            has_apd ? apd_anchors.ptr : nullptr};
   }
 };
 
@@ -88,6 +107,11 @@ class Engine final : public Backend {
   Statistics& stats_;
   const UpdateLaunch launch_;
   size_t time_ = 0, capacity_, tex_limit_, texture_bytes_, workspace_bytes_;
+  // The engine owns one pyramid level. Slots must finish before releasing
+  // these immutable device allocations, even when a pass is cancelled.
+  size_t cached_views_ = 0, anchor_stride_ = 0;
+  std::unique_ptr<Allocation<float4>> references_;
+  std::unique_ptr<Allocation<short2>> anchors_;
   std::vector<std::unique_ptr<Texture>> textures_;
   std::vector<std::unique_ptr<Workspace>> slots_;
 
@@ -151,10 +175,27 @@ class Engine final : public Backend {
          const LevelPlan& plan, UpdateLaunch launch)
       : options_(o), stats_(stats), launch_(launch), capacity_(size_t(width) * height) {
     tex_limit_ = plan.texture_limit;
-    for (int i = 0; i < plan.streams; i++)
-      slots_.push_back(std::make_unique<Workspace>(capacity_, views));
-    texture_bytes_ = plan.texture;
     workspace_bytes_ = plan.streams * plan.workspace;
+    static_assert(sizeof(short2) == 2 * sizeof(int16_t));
+    const int anchor_slots = ApdAnchorSlots(o);
+    if (anchor_slots && o.apd_taps != 25 && plan.cache_apd_references &&
+        o.geometric_iterations > 0) {
+      // PlanLevel already reserved each stream's private anchor buffer.
+      const size_t reserved = workspace_bytes_ + 32 * MiB;
+      anchor_stride_ = capacity_ * anchor_slots;
+      const size_t entry = 3 * capacity_ * sizeof(float4) + anchor_stride_ * sizeof(short2);
+      cached_views_ = ReferenceCacheCount(plan.available, reserved, tex_limit_ * plan.texture,
+                                         entry, stats.views.size());
+      if (cached_views_) {
+        references_ = std::make_unique<Allocation<float4>>(3 * cached_views_ * capacity_);
+        anchors_ = std::make_unique<Allocation<short2>>(cached_views_ * anchor_stride_);
+        workspace_bytes_ += cached_views_ * entry;
+      }
+    }
+    for (int i = 0; i < plan.streams; i++)
+      slots_.push_back(std::make_unique<Workspace>(capacity_, views, o.use_external_prior,
+                                                   o.external_prior_apd, anchor_slots));
+    texture_bytes_ = plan.texture;
   }
   void ResetCache() override {
     // Image addresses stay immutable within a scale. Invalidate depth versions
@@ -162,7 +203,7 @@ class Engine final : public Backend {
     for (auto& t : textures_)
       if (!t->image) t->key = nullptr;
   }
-  void Submit(int slot, const Job& job) override {
+  void Submit(int slot, Job job) override {
     auto& w = *slots_[slot];
     auto s = w.stream.id;
     auto& o = options_;
@@ -175,8 +216,28 @@ class Engine final : public Backend {
     view.initial_top_k = InitialTopK(o.top_k, view.source_count);
     const auto& ref = job.lenses[0];
     size_t n = w.pixels = size_t(ref.width) * ref.height;
+    const bool use_ext = o.use_external_prior && w.has_ext && job.external;
+    const bool use_apd = use_ext && o.external_prior_apd && w.has_apd;
+    const bool has_cost = job.HasInitialCost(use_ext);
+    job.protect_converged = use_ext && ProtectConverged(o);
+    // Every photo job initializes its own dense view index. Prior jobs wait
+    // for that view's Complete, and geometry waits for the entire photo pass.
+    // Neither current hypotheses nor RNG state are shared across streams.
+    auto* reference = w.reference.ptr;
+    job.reuse_reference = w.reference_level == job.level && w.reference_id == job.id;
+    const bool using_cached_ref = use_apd && job.view_index < cached_views_;
+    if (using_cached_ref) {
+      reference = references_->ptr + 3 * job.view_index * capacity_;
+      b.ext_prior = reference + capacity_;
+      b.ext_meta = reference + 2 * capacity_;
+      b.apd_anchors = anchors_->ptr + job.view_index * anchor_stride_;
+      job.reuse_reference = job.pass != Pass::Photo;
+    }
+    const auto* packed = use_ext && !job.reuse_reference
+                             ? &job.prior_cache->Get(job.view_index, *job.external, ref, o)
+                             : nullptr;
     float* transfer = w.transfers.ptr;
-    float* staged = transfer + 10 * capacity_;
+    float* staged = transfer + (w.has_ext ? 18 : 10) * capacity_;
     w.begin.Record(s);
     auto* inputs = w.host.ptr;
     *inputs = {};
@@ -197,10 +258,17 @@ class Engine final : public Backend {
       bool upsample = job.initial && (job.prev_w != ref.width || job.prev_h != ref.height);
       if (job.initial)
         upload(upsample ? b.snapshot : b.planes, job.initial, size_t(job.prev_w) * job.prev_h * 4);
+      // History belongs to this view and generation, even for non-APD and legacy APD.
+      // The same-size Delaunay input also goes through this single upload.
+      if (has_cost)
+        upload(upsample ? b.snapshot_cost : b.cost, job.cost, size_t(job.prev_w) * job.prev_h);
       if (job.prior) {
-        upload(b.cost, job.cost, n);
         upload(b.prior, job.prior->planes.data(), 4 * n);
         upload(b.mask, job.prior->mask.data(), n);
+      }
+      if (packed) {
+        upload(b.ext_prior, packed->planes.data(), 4 * n);
+        upload(b.ext_meta, packed->meta.data(), 4 * n);
       }
       unsigned long long seed = o.random_seed;
       for (unsigned x : {job.id, unsigned(job.level), unsigned(job.round), unsigned(job.pass)})
@@ -217,11 +285,37 @@ class Engine final : public Backend {
                               job.pass == Pass::Prior,
                               job.level > 0 && job.pass != Pass::Geometry,
                               seed,
-                              w.reference.ptr,
-                              d->pairs};
+                              reference,
+                              d->pairs,
+                              use_ext,
+                              o.external_prior_edge_mask,
+                              o.external_prior_completion,
+                              o.external_prior_weight,
+                              o.external_prior_low_tex_var,
+                              o.external_prior_cost_thresh,
+                              o.external_prior_depth_sigma_rel,
+                              o.external_prior_angle_sigma_deg * 0.017453292519943295f,
+                              o.external_prior_depth_edge_rel,
+                              o.external_prior_completion_conf,
+                              use_ext ? b.ext_prior : nullptr,
+                              use_ext ? b.ext_meta : nullptr,
+                              has_cost,
+                              o.apd_max_radius,
+                              ApdAnchorLimit(o, job.final_level),
+                              o.apd_strong_var,
+                              o.apd_center_weight,
+                              o.apd_plane_rel,
+                              use_apd ? b.apd_anchors : nullptr,
+                              use_apd ? o.apd_taps : 0,
+                              o.apd_trigger_cost,
+                              o.apd_min_conf,
+                              use_ext && o.external_prior_diffuse,
+                              o.center_cross,
+                              o.adaptive_propagation,
+                              o.spherical_refinement};
       w.inputs.Record(s);
       const bool reject_unsupported = job.final_level && job.round == o.geometric_iterations &&
-                                      (job.pass != Pass::Photo || !o.planar_prior);
+                                      (job.pass != Pass::Photo || !job.run_delaunay);
       LaunchPatchMatch(d, b, params, job, o.patchmatch_iterations, upsample, reject_unsupported,
                        launch_, s, w.upsampled.id);
       w.kernels.Record(s);
@@ -230,7 +324,16 @@ class Engine final : public Backend {
       CUDA_TRY(cudaMemcpyAsync(w.transfers.ptr + 4 * n, b.cost, n * sizeof(float),
                                cudaMemcpyDeviceToHost, s));
       w.done.Record(s);
+      if (using_cached_ref) {
+        // The slot's private reference buffer was bypassed and left stale.
+        w.reference_level = -1;
+        w.reference_id = 0;
+      } else {
+        w.reference_level = job.level;
+        w.reference_id = job.id;
+      }
     } catch (...) {
+      w.reference_level = -1;
       cudaStreamSynchronize(s);
       for (auto* t : w.leases) --t->refs;
       w.leases.clear();

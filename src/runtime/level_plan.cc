@@ -3,6 +3,12 @@
 #include <algorithm>
 
 namespace acmmp::detail {
+size_t ReferenceCacheCount(size_t available, size_t reserved, size_t textures,
+                           size_t reference_bytes, size_t views) {
+  if (!reference_bytes || reserved >= available || textures >= available - reserved) return 0;
+  return std::min(views, (available - reserved - textures) / reference_bytes);
+}
+
 ImagePyramid PlanImagePyramid(const Camera& camera, const Options& options) {
   const int native = int(std::max(camera.width, camera.height));
   ImagePyramid p{options.max_image_size ? std::min(native, options.max_image_size) : native};
@@ -31,7 +37,8 @@ LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel,
   p.available = free_bytes > reserve ? free_bytes - reserve : 0;
   if (o.gpu_memory_budget_mb)
     p.available = std::min(p.available, size_t(o.gpu_memory_budget_mb) * MiB);
-  p.workspace = pixels * bytes_per_pixel + 2 * MiB;
+  const size_t anchor_bytes = ApdAnchorSlots(o) * 2 * sizeof(int16_t);
+  p.workspace = pixels * (bytes_per_pixel + anchor_bytes) + 2 * MiB;
   p.texture = size_t((width + 127) / 128) * 512 * ((height + 31) / 32) * 32 + 65536;
   // Budget disjoint reference/source textures and both depth generations conservatively.
   const size_t streams_bytes = p.workspace + 2 * (sources + 1) * p.texture;
@@ -60,9 +67,10 @@ LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel,
       int max_threads = o.cpu_threads ? workers : std::min(workers, 2 * streams);
       for (int threads = max_threads; threads > 0; --threads) {
         const size_t prepare = size_t(threads) * max_input_pixels * 8;
-        const size_t working = pixels * (size_t(20) * (threads + streams) +
-                                         streams * (10 + 2 * (sources + 1)) * 4 + 24) +
-                               threads * prior_scratch;
+        const size_t working =
+            pixels * (size_t(20) * (threads + streams) +
+                      streams * ((o.use_external_prior ? 18 : 10) + 2 * (sources + 1)) * 4 + 24) +
+            threads * prior_scratch;
         const size_t buffers = total_pixels * 8 + std::max(prepare, working);
         // The first fine pass still reads the preceding level. Mapping only the
         // new generation cannot free a coarse store already resident in RAM.

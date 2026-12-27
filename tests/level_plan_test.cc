@@ -18,6 +18,15 @@ constexpr size_t kWorkspace = kPixels * kBytesPerPixel + 2 * MiB;
 constexpr size_t kTexture = 1024 * 704 * sizeof(float) + 65536;
 constexpr size_t kOneStream = kWorkspace + 18 * kTexture;
 
+TEST(ReferenceCache, PreservesTextureAndWorkspaceBudgets) {
+  EXPECT_EQ(ReferenceCacheCount(100, 50, 10, 20, 6), 2u);
+  EXPECT_EQ(ReferenceCacheCount(99, 50, 10, 20, 6), 1u);
+  EXPECT_EQ(ReferenceCacheCount(1000, 50, 10, 20, 6), 6u);
+  EXPECT_EQ(ReferenceCacheCount(50, 50, 10, 20, 6), 0u);
+  EXPECT_EQ(ReferenceCacheCount(60, 55, 10, 20, 6), 0u);
+  EXPECT_EQ(ReferenceCacheCount(100, 50, 10, 0, 6), 0u);
+}
+
 TEST(CudaLaunchLimits, ChecksOddSizesAndSharedMemorySeparately) {
   const CudaLaunchLimits limits{256, 32, 16, 32, 44, 49152};
   const CudaTile tile{32, 8};
@@ -129,6 +138,25 @@ TEST_F(LevelPlanner, SourceCountChangesDeviceCapacity) {
   EXPECT_EQ(by_sources(4).streams, 2);
   EXPECT_EQ(by_sources(8).streams, 1);
   ExpectResourceError([&] { by_sources(32); });
+}
+
+TEST_F(LevelPlanner, AllApdLayoutsReserveAnchorsBeforeSelectingStreams) {
+  o.use_external_prior = o.external_prior_apd = true;
+  o.apd_num_anchors = 6;
+  o.gpu_memory_budget_mb = o.gpu_memory_reserve_mb = 0;
+  o.gpu_streams = 2;
+  for (int taps : {9, 13, 25}) {
+    o.apd_taps = taps;
+    const size_t extra = kPixels * (taps == 25 ? 6 : 7) * 4;
+    const size_t one = kOneStream + extra;
+    ExpectResourceError([&] { Plan(kSafety + one - 1); });
+    auto plan = Plan(kSafety + 2 * one - 1);
+    EXPECT_EQ(plan.workspace, kWorkspace + extra);
+    EXPECT_EQ(plan.streams, 1);
+    EXPECT_EQ(Plan(kSafety + 2 * one).streams, 2);
+  }
+  o.use_external_prior = false;
+  EXPECT_EQ(Plan().workspace, kWorkspace);
 }
 
 TEST_F(LevelPlanner, CoarserLevelCanIncreaseConcurrencyWithSameBudget) {

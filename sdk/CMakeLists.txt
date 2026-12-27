@@ -2,10 +2,10 @@
 set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME acmmp_sdk)
 set(sdk_targets acmmp)
 if(ACMMP_BUILD_TOOLS)
-  list(APPEND sdk_targets acmmp_reconstruct acmmp_select_views acmmp_replay_fusion
-       ACMMP acmmp_select acmmp_refuse)
-  install(TARGETS acmmp_reconstruct acmmp_select_views acmmp_replay_fusion
-          ACMMP acmmp_select acmmp_refuse RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  set(sdk_tools acmmp_reconstruct acmmp_select_views acmmp_replay_fusion acmmp_post_cloud
+                ACMMP acmmp_select acmmp_refuse)
+  list(APPEND sdk_targets ${sdk_tools})
+  install(TARGETS ${sdk_tools} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(PROGRAMS ${PROJECT_SOURCE_DIR}/benchmarks/acmmp_benchmark DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(DIRECTORY ${PROJECT_SOURCE_DIR}/tools DESTINATION ${CMAKE_INSTALL_DATADIR}/acmmp FILES_MATCHING PATTERN "*.py")
   install(FILES ${PROJECT_SOURCE_DIR}/examples/reconstruct_from_memory.cc

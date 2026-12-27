@@ -22,6 +22,58 @@ enum class Pass { Photo, Prior, Geometry };
 inline int InitialTopK(int configured, int sources) {
   return configured == 0 || configured > sources ? sources : configured;
 }
+inline int ApdAnchorLimit(const Options& o, bool final_level) {
+  if (!final_level && o.apd_taps != 25 && o.apd_num_anchors > 4) return 4;
+  return o.apd_num_anchors;
+}
+inline bool ProtectConverged(const Options& o) {
+  return o.ext_protect_converged &&
+         (o.ext_protect_legacy || (o.external_prior_apd && o.apd_taps < 25));
+}
+
+#ifdef __CUDACC__
+#define ACMMP_MATCH_POLICY __host__ __device__
+#else
+#define ACMMP_MATCH_POLICY
+#endif
+ACMMP_MATCH_POLICY constexpr bool PreferExternalSeed(bool weak, bool protect, bool has_cost,
+                                                     float previous, float threshold) {
+  // A previous geometry score is not a photometric failure. Protected valid
+  // planes compete with the prior in refinement, irrespective of that score.
+  return weak || (!protect && has_cost && previous > threshold);
+}
+
+ACMMP_MATCH_POLICY constexpr bool ImprovesDataCost(float candidate, float incumbent) {
+  return candidate < incumbent - (1e-5f + 1e-4f * incumbent);
+}
+
+// The original 6x6 samples are odd in both axes. Even-even additions are
+// accessible in the SAME checkerboard tile, without loading alternate rows.
+constexpr int kCrossTaps = 5;
+ACMMP_MATCH_POLICY constexpr int CrossDx(int k) { return k == 1 ? -2 : k == 2 ? 2 : 0; }
+ACMMP_MATCH_POLICY constexpr int CrossDy(int k) { return k == 3 ? -2 : k == 4 ? 2 : 0; }
+
+ACMMP_MATCH_POLICY constexpr bool NeedsExtension(int good, int bad) { return good == 0 || bad > 2; }
+#undef ACMMP_MATCH_POLICY
+
+struct PackedExternalPrior {
+  std::vector<float> planes, meta;
+};
+// One instance per level. The validated scene index is a dense key for the view ID.
+// A miss borrows scratch only until Submit copies it into the slot's pinned staging area.
+class LevelPriorCache {
+ public:
+  static constexpr size_t PackedBytes(size_t pixels) { return 8 * sizeof(float) * pixels; }
+  LevelPriorCache(size_t views, size_t max_pixels, size_t total_pixels, size_t available);
+  const PackedExternalPrior& Get(size_t index, const PriorView&, const Lens&, const Options&);
+  size_t Bytes() const { return bytes_; }
+
+ private:
+  std::vector<PackedExternalPrior> entries_;
+  PackedExternalPrior scratch_;
+  size_t bytes_ = 0, remaining_ = 0;
+};
+
 struct Job {
   size_t view_index = 0;
   int level, round;
@@ -34,6 +86,12 @@ struct Job {
   const float* cost = nullptr;
   int prev_w = 0, prev_h = 0;
   const Prior* prior = nullptr;
+  const PriorView* external = nullptr;
+  LevelPriorCache* prior_cache = nullptr;
+  bool run_delaunay = true;
+  bool protect_converged = false, reuse_reference = false;
+
+  bool HasInitialCost(bool use_ext) const { return initial && cost && (prior || use_ext); }
 };
 struct Device {
   std::string name, uuid;
@@ -49,7 +107,7 @@ size_t FreeDeviceMemory();
 class Backend {
  public:
   virtual ~Backend() = default;
-  virtual void Submit(int slot, const Job& job) = 0;
+  virtual void Submit(int slot, Job job) = 0;
   virtual bool Complete(int slot, float* packed, float* cost) = 0;
   virtual void ResetCache() = 0;
 };

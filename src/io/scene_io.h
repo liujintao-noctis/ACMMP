@@ -9,13 +9,18 @@ namespace fs = std::filesystem;
 struct SceneInput {
   Scene scene;
   std::vector<cv::Mat> pixels;
+  std::vector<cv::Mat> prior_depths, prior_normals, prior_confs, prior_edges;
 };
 struct OutputOptions {
   bool save_depth = true, save_normal = true, save_cost = false, save_point_cloud = true;
 };
 void LoadReconstructionConfig(const fs::path&, Options&, OutputOptions&);
 Scene ReadViewPairs(const fs::path&);
-SceneInput LoadScene(const fs::path&, int threads);
+cv::Mat ReadPriorEdge(const fs::path&, cv::Size native, cv::Size target);
+// max_edge aligns images and priors for the public View contract. Without
+// priors the pyramid owns resizing, preserving the original sampling order.
+SceneInput LoadScene(const fs::path&, int threads, const fs::path& priors_dir = {},
+                      int max_edge = 0);
 class ReconstructionWriter : public ResultSink {
  public:
   ReconstructionWriter(fs::path out, OutputOptions flags);

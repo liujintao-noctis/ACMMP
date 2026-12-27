@@ -8,7 +8,7 @@ Linux C++17 / CUDA 多视图稠密重建库。输入是已去畸变的针孔影�
 
 - [公开接口](include/acmmp/acmmp.h)和[视图选择](include/acmmp/view_selection.h)对外提供内存 API，[src/sdk/](src/sdk/) 实现 SDK 入口和错误转换。
 - [sdk/](sdk/README.md) 提供打包规则、外部工程接入说明和本地生成的 CPU、CUDA 两套安装目录。构建目标和安装组件统一使用 `acmmp_sdk`。
-- 2.1 只提供原始 F0 融合。从 2.0 更新的 C++ 调用方请删除 `Options::fusion_stage` 并使用配套头文件重新构建。
+- 室内场景可使用[多视角几何筛选](docs/ACMMP_v4.md)和[速度配置](docs/ACMMP_v4_speed.md)。从 2.0 更新的 C++ 调用方请删除 `Options::fusion_stage` 并使用配套头文件重新构建。
 
 ## 使用稀疏轨迹自动选帧
 
@@ -21,7 +21,7 @@ install/bin/acmmp_reconstruct --input /path/to/selected --output /path/to/dense 
   --config install/share/acmmp/config/selection.yaml
 ```
 
-旧版目录输入和内存接口仍可使用。2.1.1 客户端在原接口上可继续使用。详见[选帧和融合说明](docs/ACMMP开发与使用说明.md#自动选帧和融合回放)及[稀疏输入示例](examples/select_from_memory.cc)。
+旧版目录输入和 `Initialize(options)` 仍可使用。SDK 3.0 扩展了 `View` 和 `Options`，2.x 客户端需要配套头文件重新编译并链接 `libacmmp.so.3`。详见[选帧和融合说明](docs/ACMMP开发与使用说明.md#自动选帧和融合回放)及[稀疏输入示例](examples/select_from_memory.cc)。
 
 ## 快速开始
 

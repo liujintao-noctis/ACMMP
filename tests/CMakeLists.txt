@@ -10,6 +10,12 @@ gtest_discover_tests(acmmp_tests)
 if(ACMMP_BUILD_TOOLS)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}")
+      add_test(NAME Tools.InstalledSdk
+               COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/sdk_install_test.py"
+                       "${CMAKE_COMMAND}" "${PROJECT_BINARY_DIR}" "$<CONFIG>"
+                       "${CMAKE_INSTALL_BINDIR}" "${CMAKE_INSTALL_LIBDIR}")
+    endif()
     execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import cv2, numpy"
                     RESULT_VARIABLE have_python_modules ERROR_QUIET)
     if(have_python_modules EQUAL 0)
