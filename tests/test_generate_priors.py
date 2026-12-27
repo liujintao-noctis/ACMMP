@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from threading import get_ident
 from types import SimpleNamespace
@@ -29,6 +29,36 @@ def make_view(src=(160, 120), dst=(160, 120)):
 
 
 class LocalAffineTest(unittest.TestCase):
+    def test_tiled_grid_matches_full_endpoint_interpolation_bytes(self):
+        rng = np.random.default_rng(538)
+        for size in ((1, 1), (19, 128), (123, 259), (161, 77)):
+            w, h = size
+            for nx, ny in ((4, 3), (7, 8)):
+                field = rng.standard_normal((ny, nx)).astype(np.float32)
+                i, u = gp._axis_weights(np.arange(w), w, nx)
+                j, v = gp._axis_weights(np.arange(h), h, ny)
+                u, v = u.astype(np.float32), v.astype(np.float32)[:, None]
+                rows = field[:, i] * (1 - u) + field[:, i + 1] * u
+                full = rows[j] * (1 - v) + rows[j + 1] * v
+                self.assertEqual(gp._expand_grid(field, size).tobytes(), full.tobytes())
+
+    def test_dense_window_tiles_preserve_pivots_masks_and_sparse_arithmetic(self):
+        rng = np.random.default_rng(163)
+        for count in (1, 2, 5):
+            windows = []
+            for _ in range(count):
+                depth = rng.uniform(.98, 1.02, (99, 53)).astype(np.float32)
+                weight = rng.random(depth.shape, dtype=np.float32)
+                weight[::17] = 0
+                weight[31:34] = 1
+                windows.append((depth, weight))
+            # Flat validation vectors use the original full-array reduction.
+            flat = gp._fuse_aligned([(d.ravel(), w.ravel()) for d, w in windows])
+            actual = gp._fuse_aligned(windows)
+            for dense, expected in zip(actual, flat):
+                self.assertEqual(dense.shape, depth.shape)
+                self.assertEqual(dense.tobytes(), expected.tobytes())
+
     def test_warp_outliers_and_unseen_points(self):
         rng = np.random.default_rng(22)
         w, h = 321, 241
@@ -225,6 +255,57 @@ class GeometryTest(unittest.TestCase):
         self.assertEqual(set(np.unique(grown)), {0, 255})
 
 
+class LocalFeatureTest(unittest.TestCase):
+    def test_opt_in_requires_overlapping_local_windows(self):
+        self.assertFalse(options().reuse_da3_features)
+        for mode, args in (("da3", []), ("da3", ["--fast-local"]),
+                           ("moge", ["--fast-local", "--chunk-size", "4", "--stride", "2"])):
+            with self.assertRaises(SystemExit):
+                options(mode, "--reuse-da3-features", *args)
+        with ExitStack() as stack, self.assertRaisesRegex(ValueError, "DINOv2"):
+            gp._cache_da3_blocks(stack, SimpleNamespace(model=object()))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
+    def test_only_identical_local_tokens_can_be_reused(self):
+        import torch
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.batches = []
+
+            def forward(self, x, pos=None, attn_mask=None):
+                self.batches.append(len(x))
+                return x * 2 if pos is None else x * 2 + pos
+
+        blocks = [Block().eval() for _ in range(24)]
+        encoder = SimpleNamespace(alt_start=8, rope_start=8, blocks=blocks)
+        backbone = SimpleNamespace(name="vitl", pretrained=encoder)
+        model = SimpleNamespace(model=SimpleNamespace(backbone=backbone))
+        x = torch.arange(48, dtype=torch.float32).reshape(8, 2, 3)
+        x[4, 0, 0] = 0.
+        with torch.no_grad():
+            with self.assertRaisesRegex(RuntimeError, "cancelled"), ExitStack() as stack:
+                caches = gp._cache_da3_blocks(stack, model)
+                previous = blocks[0](x[:4], pos=None)
+                previous.zero_()  # Camera conditioning must not mutate the cache.
+                self.assertTrue(torch.equal(blocks[0](x[2:6]), 2 * x[2:6]))
+                x[4, 0, 0] = -0.
+                blocks[0](x[4:8])  # Same float comparison, different bit pattern.
+                blocks[0](x[:4])
+                blocks[0](x[2:6], pos=1)
+                blocks[0](x[4:7])
+                self.assertEqual(blocks[0].batches, [4, 2, 4, 4, 4, 3])
+                self.assertEqual(caches[0].hits, 1)
+                blocks[8](x[:4])
+                blocks[8](x[2:6])
+                self.assertEqual(blocks[8].batches, [4, 4])
+                blocks[1](x[:4])
+                raise RuntimeError("cancelled")
+            blocks[1](x[2:6])
+            self.assertEqual(blocks[1].batches, [4, 4])
+
+
 class PipelineTest(unittest.TestCase):
     def test_priors_never_overwrite_old_files_or_follow_output_links(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,6 +465,37 @@ class PipelineTest(unittest.TestCase):
             normal = gp.read_dmb(args.out / "00000007_normal.dmb")
             self.assertGreater(np.ptp(z), 0.06)
             np.testing.assert_allclose(normal[..., 2], -1, atol=1e-6)
+
+    def test_fast_local_overlaps_moge_import_and_propagates_worker_errors(self):
+        args = options("da3_moge_fast", "--workers", "1")
+        args.fast_local = True
+        producer = get_ident()
+        events = []
+
+        class Model:
+            def to(self, device):
+                return self
+
+            def eval(self):
+                events.append("da3_ready")
+                return self
+
+        def import_moge(_):
+            self.assertNotEqual(producer, get_ident())
+            self.assertEqual(events, ["da3_ready"])
+            raise ImportError("missing MoGe dependency")
+
+        view = make_view()
+        depth = np.ones((30, 40), np.float32)
+        with (tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool,
+              patch.dict(sys.modules, torch=SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None))),
+              patch.object(gp, "da3_class", return_value=Model),
+              patch.object(gp, "_load_model", return_value=Model()),
+              patch.object(gp, "moge_class", side_effect=import_moge),
+              patch.object(gp, "run_da3_chunks", return_value=[(view, [(depth, depth)])])):
+            args.out = Path(tmp)
+            with self.assertRaisesRegex(ImportError, "missing MoGe dependency"):
+                gp.generate([view], pool.submit(dict), args, pool, SimpleNamespace(type="cpu"))
 
     def test_fast_moge_loads_on_worker_but_moves_on_producer(self):
         events = []
