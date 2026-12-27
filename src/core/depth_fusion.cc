@@ -82,6 +82,7 @@ struct Observation {
   int view, pixel;       // One color/cost/occupancy sample per camera.
   float reproj2, plane;  // Squared pixel error and unsigned world-space residual.
   float precision;       // Relative depth precision. Each view casts at most one vote.
+  float joint_score = 0.f;
 };
 
 struct Candidate {
@@ -187,6 +188,8 @@ struct FusionPass {
   const float normal_cos = std::cos(angle * float(CV_PI / 180.0));
   const float e2 = o.max_reprojection_error_px * o.max_reprojection_error_px;
   const bool plane_gate = weighted && (f.max_plane_dist_ratio > 0.f || f.max_plane_dist_m > 0.f);
+  const bool joint = weighted && f.joint_consistency && !prior;
+  const float joint_cos = std::cos(f.joint_normal_deg * float(CV_PI / 180.0));
 
   float PlaneLimit(float z) const {
     float limit = f.max_plane_dist_ratio > 0.f ? z * f.max_plane_dist_ratio
@@ -198,6 +201,26 @@ struct FusionPass {
     if (!f.priors.empty() && f.priors[i].edge && f.priors[i].edge[y * frames[i].lens.width + x])
       return true;
     return DepthEdge(maps[i].depth, x, y, z, guard ? f.max_depth_grad_rel : 0.05f);
+  }
+
+  // A nearer measured surface occludes the candidate and is never a conflict.
+  // Read the original nearest ray, not a 2x2 layer chosen to match the hypothesis.
+  // Use one independent vote per paired camera, even when its pixel is occupied.
+  bool VisibilityRejected(int i, int x, int y, XYZ p, int j, int u, int v, float projected,
+                          int& strong_conflicts, int& weak_conflicts) const {
+    float measured = maps[j].depth.at<float>(v, u);
+    if (!(projected < measured * (1.f - f.conflict_depth_ratio))) return false;
+    XYZ a = p - centers[i], b = p - centers[j];
+    constexpr float cos80 = 0.17364818f;
+    if (a.dot(b) < cos80 * std::sqrt(a.dot(a) * b.dot(b))) return false;
+    if (!WeakTexture(frames[j].color, u, v, f.reliability_max_var))
+      return ++strong_conflicts >= f.strong_conflict_views;
+    // A weak source has to be more reliable. Missing costs or a tie do not
+    // establish that ordering. Here a lower matching cost is better.
+    if (!maps[i].cost.empty() && !maps[j].cost.empty() &&
+        maps[j].cost.at<float>(v, u) < maps[i].cost.at<float>(y, x))
+      return ++weak_conflicts >= f.weak_conflict_views;
+    return false;
   }
 
   // Cached MVS normals are in world coordinates. Aligned priors are in camera coordinates.
@@ -426,6 +449,7 @@ struct FusionPass {
     if (!required || required > int(sources.size())) return 0;
     XYZ n{nd[0], nd[1], nd[2]};
     const bool valid_n = ValidNormal(n);
+    if (joint && !valid_n) return 0;
     if (valid_n) n /= float(cv::norm(n));
     auto p = BackprojectToWorld(c, x, y, z);
     if (min_cos > 0.f && (!valid_n || ViewCos(p - centers[i], n) < min_cos)) return 0;
@@ -434,6 +458,9 @@ struct FusionPass {
     }
 
     int checks = 0, violations = 0;
+    const bool check_visibility = weighted && f.visibility_conflicts && !prior &&
+                                  WeakTexture(frames[i].color, x, y, f.reliability_max_var);
+    int strong_conflicts = 0, weak_conflicts = 0;
     for (int k = 0; k < int(sources.size()); ++k) {
       int j = sources[k];
       const auto& other = frames[j].lens;
@@ -441,6 +468,9 @@ struct FusionPass {
       if (!(uv[0] >= 0 && uv[0] < other.width - .5f && uv[1] >= 0 && uv[1] < other.height - .5f))
         continue;
       int u = int(uv[0] + .5f), v = int(uv[1] + .5f);
+      if (check_visibility && !f.visibility_all_views &&
+          VisibilityRejected(i, x, y, p, j, u, v, uv[2], strong_conflicts, weak_conflicts))
+        return 0;
       Sample sample{u, v, float(u), float(v), {}};
       const bool subpixel = refine && f.subpixel_match;
       const bool sampled = !subpixel || Subpixel(j, uv, sample);
@@ -495,7 +525,7 @@ struct FusionPass {
             if (min_cos > 0.f && ViewCos(point - centers[j], n_src) < min_cos) return false;
             if (angle > 0.f && valid_n && n.dot(n_src) < normal_cos) return false;
           } else {
-            if (min_cos > 0.f || plane_gate) return false;
+            if (min_cos > 0.f || plane_gate || joint) return false;
             n_src = {};
           }
           if constexpr (refine) {
@@ -504,6 +534,14 @@ struct FusionPass {
             obs[k + 1] = {
                 point, n_src,           px, py, d, j, row * other.width + col, dx * dx + dy * dy,
                 plane, sample.precision};
+            if (joint) {
+              float cosine = std::clamp(n.dot(n_src), -1.f, 1.f);
+              if (cosine <= joint_cos) return false;
+              // Pixel round trip, relative Z error and normal angle in radians.
+              float error = std::sqrt(obs[k + 1].reproj2) + 200.f * std::abs(back[2] - z) / z +
+                            10.f * std::acos(cosine);
+              obs[k + 1].joint_score = std::exp(-error);
+            }
           }
         }
         return true;
@@ -524,6 +562,24 @@ struct FusionPass {
               hits[k] = r * other.width + col;
             }
           }
+      }
+    }
+    if (check_visibility && f.visibility_all_views) {
+      // Evaluate the wider visibility set only for candidates that can clear
+      // the minimum support count. Unpaired cameras may veto but never vote.
+      int votes = 0;
+      for (size_t k = 0; k < sources.size(); ++k) votes += hits[k] >= 0;
+      if (votes < required) return 0;
+      for (int j = 0; j < int(frames.size()); ++j) {
+        if (i == j) continue;
+        const auto& other = frames[j].lens;
+        auto uv = ProjectWorldToCamera(other, p);
+        if (!(uv[0] >= 0.f && uv[0] < other.width - .5f && uv[1] >= 0.f &&
+              uv[1] < other.height - .5f))
+          continue;
+        if (VisibilityRejected(i, x, y, p, j, int(uv[0] + .5f), int(uv[1] + .5f), uv[2],
+                               strong_conflicts, weak_conflicts))
+          return 0;
       }
     }
     if (weak || prior) return required;
@@ -617,6 +673,16 @@ struct FusionPass {
 
   bool Estimate(const Observation* obs, int count, int required, Candidate& result) const {
     const auto& ref = obs[0];
+    float joint_sum = 0.f;
+    if (joint) {
+      // Reduce only the votes left after the coupled path's occupancy recheck.
+      for (int k = 1; k < count; ++k) joint_sum += obs[k].joint_score;
+      const auto& image = frames[ref.view].color;
+      bool flat =
+          WeakTexture(image, ref.pixel % image.cols, ref.pixel / image.cols, f.reliability_max_var);
+      if (joint_sum <= (count - 1) * (flat ? f.joint_weak_min_score : f.joint_min_score))
+        return false;
+    }
     float footprint = Footprint(frames[ref.view].lens, ref.z);
     if (!(footprint > 0.f && std::isfinite(footprint))) return false;
     float weights[kMaxObservations], final_weights[kMaxObservations];
@@ -670,6 +736,12 @@ struct FusionPass {
       p *= 1.f / sum;
     }
     if (!std::isfinite(p.dot(p))) return false;
+    if (joint && f.decouple_support_dedup) {
+      // Rank by geometric evidence actually retained after trimming a second layer.
+      quality = 0.f;
+      for (int k = 1; k < count; ++k)
+        if (final_weights[k] > 0.f) quality += obs[k].joint_score;
+    }
     XYZ normal{}, rgb{};
     float scatter = 0.f;
     for (int i = 0; i < count; ++i) {
@@ -1147,9 +1219,9 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
   const bool weighted = o.fusion_mode == 1;
   const auto& options = o.fusion;
   const bool refine =
-      weighted &&
-      (options.subpixel_match || options.robust_3d_fusion || options.max_plane_dist_ratio > 0.f ||
-       options.max_plane_dist_m > 0.f || options.decouple_support_dedup);
+      weighted && (options.joint_consistency || options.subpixel_match ||
+                   options.robust_3d_fusion || options.max_plane_dist_ratio > 0.f ||
+                   options.max_plane_dist_m > 0.f || options.decouple_support_dedup);
   if (refine) {
     for (const auto& list : refs)
       if (list.size() >= kMaxObservations)

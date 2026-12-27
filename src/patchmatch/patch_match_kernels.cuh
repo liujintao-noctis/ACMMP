@@ -42,7 +42,7 @@ __global__ void UpsampleDepthAndNormals(Inputs* src, Buffers b, int w, int h) {
   if constexpr (WithCost) b.cost[y * c.width + x] = weight > 0.f ? total_cost / weight : 2.f;
 }
 
-template <int Capacity, bool Masked = false>
+template <int Capacity, bool Masked, bool Extended>
 __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, bool initial,
                                  bool protect) {
   int2 pt = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
@@ -82,8 +82,8 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
     f.w = PlaneOffsetAtDepth(c, pt, f.w, f);
   }
   b.planes[i] = f;
-  const float photo =
-      InitialCostAndSupport<Capacity, Masked>(src->images, src->cameras, pt, f, b.selected + i, p);
+  const float photo = InitialCostAndSupport<Capacity, Masked, Extended>(src->images, src->cameras,
+                                                                        pt, f, b.selected + i, p);
   float cost = photo;
   if constexpr (Masked) {
     // A textureless pixel with a photometrically verified plane can only keep its
@@ -106,7 +106,7 @@ __device__ int2 CheckerboardPixel(int color) {
   return make_int2(x, 2 * (blockIdx.y * blockDim.y + threadIdx.y) + ((x + color) & 1));
 }
 
-template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
+template <int Capacity, bool CachedGray, bool UseExtPrior, int ApdTaps, bool Extended>
 __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, PatchMatchParams p,
                                                        int iter, int color, bool protect) {
   ReferenceTile tile;
@@ -114,16 +114,20 @@ __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, P
     extern __shared__ float reference_gray[];
     if constexpr (UseExtPrior) {
       constexpr bool compact = ApdTaps == 9 || ApdTaps == 13;
-      const int weights = compact ? kSharedTapCount * blockDim.x * blockDim.y : 0;
+      const int weights = compact
+                              ? (kSharedTapCount + (Extended && p.center_cross ? kCrossTaps : 0)) *
+                                    blockDim.x * blockDim.y
+                              : 0;
       tile = LoadReferenceTileExt(src->images[0], b.ext_meta, src->cameras[0].width,
                                   src->cameras[0].height, color, reference_gray + weights);
       if constexpr (compact)
-        CacheCenterWeights(tile, reference_gray, p, src->cameras[0], CheckerboardPixel(color));
+        CacheCenterWeights<Extended>(tile, reference_gray, p, src->cameras[0],
+                                     CheckerboardPixel(color));
     } else {
       tile = LoadReferenceTile(src->images[0], color, reference_gray);
     }
   }
-  PropagateAndRefine<Capacity, CachedGray, UseExtPrior, ApdTaps>(
+  PropagateAndRefine<Capacity, CachedGray, UseExtPrior, ApdTaps, Extended>(
       src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost, b.planes, b.cost,
       b.previous, b.random, b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile,
       protect);

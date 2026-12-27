@@ -149,12 +149,32 @@ struct Options {
     bool decouple_support_dedup = false;
     float dedup_cell_scale = 0.f;   // Radius in pixel footprints. Zero selects one footprint.
     float dedup_normal_deg = 35.f;  // Only merge surfaces with more closely aligned normals.
+
+    // Optional v4 checks for weighted MVS fusion. The score is the arithmetic
+    // mean over surviving source cameras, never over the reference itself.
+    bool joint_consistency = false;
+    float joint_normal_deg = 10.f;
+    float joint_min_score = 0.30f;
+    float joint_weak_min_score = 0.45f;
+    float reliability_max_var = 16.f;  // 3x3 gray variance for both v4 checks.
+    bool visibility_conflicts = false;
+    bool visibility_all_views = false;  // Include non-paired cameras for conflict checks only.
+    float conflict_depth_ratio = 0.01f;
+    int strong_conflict_views = 2;
+    int weak_conflict_views = 4;
   } fusion;
 
   // Protect converged planes by default for compact APD. Set the second flag as
   // well to opt into the same policy with legacy 25-tap APD or without APD.
   bool ext_protect_converged = true;
   bool ext_protect_legacy = false;
+
+  // With an 11x11 stride-two stencil add the center and four axial taps.
+  bool center_cross = false;
+  // Extend unpromising support sectors on the frozen photometric cost map.
+  bool adaptive_propagation = false;
+  // Tangent-space normal proposals and a source-pixel based depth interval.
+  bool spherical_refinement = false;
 };
 
 struct ViewStatistics {

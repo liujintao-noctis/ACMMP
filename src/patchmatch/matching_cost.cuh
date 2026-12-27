@@ -69,6 +69,7 @@ __device__ __forceinline__ float ExtTapWeightCached(const PatchMatchParams& p, f
 
 // Every hypothesis at a pixel reuses the same bilateral factors and prior mask.
 // Keep each tap contiguous across the block. Each lane reads only its own writes.
+template <bool Extended>
 __device__ __forceinline__ void CacheCenterWeights(ReferenceTile& tile, float* storage,
                                                    const PatchMatchParams& params, const Lens& c,
                                                    int2 p) {
@@ -92,10 +93,23 @@ __device__ __forceinline__ void CacheCenterWeights(ReferenceTile& tile, float* s
       weights += stride;
     }
   }
+  if (Extended && params.center_cross) {
+#pragma unroll
+    for (int k = 0; k < kCrossTaps; ++k) {
+      const int dx = CrossDx(k), dy = CrossDy(k);
+      const int2 q = make_int2(p.x + dx, p.y + dy);
+      const float mask = ExtTapWeightCached(params, meta, p.x, p.y, q, tile);
+      *weights = mask ? ComputeBilateralWeight(dx, dy, tile.Sample<true>(0, q), center,
+                                               params.sigma_spatial, params.sigma_color)
+                      : -1.f;
+      weights += stride;
+    }
+  }
 }
 
 // Reference statistics depend only on the pixel and the scale, not on the
 // plane hypothesis or the source image. Keep the original row reduction order.
+template <bool Extended>
 __global__ void ComputeReferencePatchStats(Inputs* src, PatchMatchParams p) {
   int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
   const Lens& c = src->cameras[0];
@@ -123,12 +137,25 @@ __global__ void ComputeReferencePatchStats(Inputs* src, PatchMatchParams p) {
     sum += sum_row;
     square += square_row;
   }
+  if (Extended && p.center_cross) {
+    for (int k = 0; k < kCrossTaps; ++k) {
+      const int i = CrossDx(k), j = CrossDy(k);
+      if (!ExtTapWeight(p, c.width, c.height, center_meta, x, y, x + i, y + j)) continue;
+      float r = tex2D<float>(tex, x + i + .5f, y + j + .5f);
+      float w = ComputeBilateralWeight(i, j, r, center, p.sigma_spatial, p.sigma_color);
+      sum += w * r;
+      square += w * r * r;
+      total += w;
+      lo = fminf(lo, r);
+      hi = fmaxf(hi, r);
+    }
+  }
   float inv = total > 0 ? 1.f / total : 0.f;
   sum *= inv;
   square *= inv;
   p.reference[y * c.width + x] = make_float4(center, inv, sum, hi > lo ? square - sum * sum : 0.f);
 }
-template <bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
+template <bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false>
 __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Lens ref_camera,
                                   const cudaTextureObject_t src_image, const Lens src_camera,
                                   int source, const int2 p, const float4 plane_hypothesis,
@@ -216,6 +243,34 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
         sum_src_src += sum_src_src_row;
         sum_ref_src += sum_ref_src_row;
       }
+      if (Extended && params.center_cross) {
+#pragma unroll 1
+        for (int k = 0; k < kCrossTaps; ++k) {
+          const int i = CrossDx(k), j = CrossDy(k);
+          const int2 q = make_int2(p.x + i, p.y + j);
+          const float ref = tile.Sample<CachedGray>(ref_image, q);
+          float weight;
+          if constexpr (CachedGray && compact) {
+            weight = tile.weights[(kSharedTapCount + k) * blockDim.x * blockDim.y];
+            if (weight < 0.f) continue;
+          } else {
+            if constexpr (UseExtPrior) {
+              if (!ExtTapWeight(params, ref_camera.width, ref_camera.height, center_meta, p.x, p.y,
+                                q.x, q.y))
+                continue;
+            }
+            weight = ComputeBilateralWeight(i, j, ref, ref_center_pix, params.sigma_spatial,
+                                            params.sigma_color);
+          }
+          const float2 sp = WarpPixelToSource(H, q);
+          const float sv = tex2D<float>(src_image, sp.x + .5f, sp.y + .5f);
+          src_lo = fminf(src_lo, sv);
+          src_hi = fmaxf(src_hi, sv);
+          sum_src += weight * sv;
+          sum_src_src += weight * sv * sv;
+          sum_ref_src += weight * ref * sv;
+        }
+      }
       if (src_hi > src_lo) {
         sum_src *= inv_bilateral_weight_sum;
         sum_src_src *= inv_bilateral_weight_sum;
@@ -259,7 +314,7 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
   }
 }
 
-template <int Capacity, bool Masked = false>
+template <int Capacity, bool Masked = false, bool Extended = false>
 __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const Lens* cameras,
                                        const int2 p, const float4 plane_hypothesis,
                                        unsigned int* selected_views,
@@ -273,8 +328,8 @@ __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const 
   for (int i = 1; i < params.num_images; ++i) {
     // Compact APD must compare the initial and updated planes on the same masked
     // reference taps. Otherwise the hierarchy can keep a spurious low initial cost.
-    float c = BilateralNccCost<false, Masked>(images[0], cameras[0], images[i], cameras[i], i, p,
-                                              plane_hypothesis, params);
+    float c = BilateralNccCost<false, Masked, 0, Extended>(
+        images[0], cameras[0], images[i], cameras[i], i, p, plane_hypothesis, params);
     cost_vector[i - 1] = c;
     cost_vector_copy[i - 1] = c;
     cost_count++;
@@ -304,12 +359,12 @@ __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const 
   }
 }
 
-template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0>
+template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false>
 __device__ void ComputeSourceCosts(const cudaTextureObject_t* images, const Lens* cameras,
                                    const int2 p, const float4 plane_hypothesis, float* cost_vector,
                                    const PatchMatchParams params, const ReferenceTile& tile) {
   for (int i = 1; i < params.num_images; ++i) {
-    cost_vector[i - 1] = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps>(
+    cost_vector[i - 1] = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended>(
         images[0], cameras[0], images[i], cameras[i], i, p, plane_hypothesis, params, tile);
   }
 }

@@ -27,6 +27,7 @@ struct PatchMatchParams {
   int apd_taps;
   float apd_trigger_cost, apd_min_conf;
   bool ext_diffuse;
+  bool center_cross, adaptive_propagation, spherical_refinement;
 };
 struct Inputs {
   Lens cameras[33];

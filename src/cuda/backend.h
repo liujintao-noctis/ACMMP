@@ -46,6 +46,14 @@ ACMMP_MATCH_POLICY constexpr bool PreferExternalSeed(bool weak, bool protect, bo
 ACMMP_MATCH_POLICY constexpr bool ImprovesDataCost(float candidate, float incumbent) {
   return candidate < incumbent - (1e-5f + 1e-4f * incumbent);
 }
+
+// The original 6x6 samples are odd in both axes. Even-even additions are
+// accessible in the SAME checkerboard tile, without loading alternate rows.
+constexpr int kCrossTaps = 5;
+ACMMP_MATCH_POLICY constexpr int CrossDx(int k) { return k == 1 ? -2 : k == 2 ? 2 : 0; }
+ACMMP_MATCH_POLICY constexpr int CrossDy(int k) { return k == 3 ? -2 : k == 4 ? 2 : 0; }
+
+ACMMP_MATCH_POLICY constexpr bool NeedsExtension(int good, int bad) { return good == 0 || bad > 2; }
 #undef ACMMP_MATCH_POLICY
 
 struct PackedExternalPrior {

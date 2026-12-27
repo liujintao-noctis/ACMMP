@@ -9,6 +9,7 @@
 #include "io/scene_io.h"
 #include "patchmatch/apd_config.h"
 #include "patchmatch/depth_filter.cuh"
+#include "patchmatch/refinement_math.h"
 namespace acmmp {
 using namespace detail;
 namespace {
@@ -272,6 +273,12 @@ TEST(Config, ReconstructionApdYaml) {
     return o;
   };
   const auto legacy = load("  apd_num_anchors: 6");
+  EXPECT_FALSE(legacy.center_cross || legacy.adaptive_propagation || legacy.spherical_refinement);
+  auto extended = load(
+      "  center_cross: true\n  adaptive_propagation: true\n"
+      "  spherical_refinement: true");
+  EXPECT_TRUE(extended.center_cross && extended.adaptive_propagation &&
+              extended.spherical_refinement);
   EXPECT_EQ(legacy.apd_taps, 25);
   EXPECT_FALSE(legacy.external_prior_diffuse);
   EXPECT_FALSE(ProtectConverged(legacy));
@@ -295,6 +302,63 @@ TEST(Config, ReconstructionApdYaml) {
   EXPECT_THROW(load("  apd_trigger_cost: bad"), std::invalid_argument);
   EXPECT_THROW(load("  external_prior_diffuse: 2"), std::invalid_argument);
   std::filesystem::remove(path);
+}
+
+TEST(PatchMatch, CenterTapsShareCheckerboardParityAndRequireSparseEleven) {
+  EXPECT_EQ(CrossDx(0), 0);
+  EXPECT_EQ(CrossDy(0), 0);
+  for (int k = 1; k < kCrossTaps; ++k) {
+    EXPECT_EQ(std::abs(CrossDx(k)) + std::abs(CrossDy(k)), 2);
+    EXPECT_EQ((CrossDx(k) + CrossDy(k)) & 1, 0);
+    for (int j = 0; j < k; ++j) EXPECT_TRUE(CrossDx(j) != CrossDx(k) || CrossDy(j) != CrossDy(k));
+  }
+  Options o;
+  o.center_cross = true;
+  EXPECT_NO_THROW(ValidateOptions(o));
+  o.radius_increment = 1;
+  EXPECT_THROW(ValidateOptions(o), Status);
+  o.radius_increment = 2;
+  o.patch_size = 9;
+  EXPECT_THROW(ValidateOptions(o), Status);
+}
+
+TEST(PatchMatch, ReliableSectorDoesNotExpand) {
+  EXPECT_TRUE(NeedsExtension(0, 0));
+  EXPECT_TRUE(NeedsExtension(2, 3));
+  EXPECT_FALSE(NeedsExtension(1, 2));
+  EXPECT_FALSE(NeedsExtension(6, 0));
+}
+
+TEST(PatchMatch, DepthSensitivityUsesPerpendicularParallax) {
+  const float lateral[3] = {.4f, 0.f, 0.f};
+  const float forward[3] = {0.f, 0.f, .4f};
+  EXPECT_NEAR(ProjectionSensitivitySquared(0, 0, 1, lateral, 2000, 1800, 3),
+              (800.f / 9) * (800.f / 9), .01f);
+  EXPECT_EQ(ProjectionSensitivitySquared(0, 0, 1, forward, 2000, 1800, 3), 0.f);
+  EXPECT_EQ(ProjectionSensitivitySquared(0, 0, -1, lateral, 2000, 1800, 3), 0.f);
+  // Numerical derivative for a rotated, non-centered ray.
+  const float t[] = {.25f, -.07f, .2f};
+  auto project = [&](double z) {
+    return cv::Vec2d(820 * (.2 * z + t[0]) / (.9 * z + t[2]),
+                     710 * (.3 * z + t[1]) / (.9 * z + t[2]));
+  };
+  auto d = (project(1.801) - project(1.799)) * 500;
+  EXPECT_NEAR(ProjectionSensitivitySquared(.2f, .3f, .9f, t, 820, 710, 1.8f), d.dot(d), .02);
+}
+
+TEST(PatchMatch, SphericalStepIsFiniteAndIsotropicAtPoles) {
+  struct Unit {
+    float x, y, z;
+  };
+  for (Unit n : {Unit{0, 0, 1}, Unit{0, 0, -1}, Unit{.6f, .8f, 0}, Unit{.8f, 0, -.6f}}) {
+    for (float a : {0.f, .05f, -.02f}) {
+      for (float phi : {0.f, 2.f, 4.f, 6.f}) {
+        auto q = SphericalStep(n, a, phi);
+        EXPECT_NEAR(q.x * q.x + q.y * q.y + q.z * q.z, 1.f, 1e-6f);
+        EXPECT_NEAR(q.x * n.x + q.y * n.y + q.z * n.z, std::cos(a), 1e-6f);
+      }
+    }
+  }
 }
 
 TEST(PatchMatch, ProtectsInheritedPlanesAndAllowsSmallMatchedGains) {
@@ -471,6 +535,69 @@ Options GpuTestOptions() {
   Options o;
   o.host_memory_budget_mb = 6144;
   return o;
+}
+
+TEST(Gpu, CenterCrossSeesOnePixelWideLinesWithAndWithoutCompactApd) {
+  constexpr int w = 127, h = 97;
+  std::vector<float> depth(w * h, 2.f);
+  auto scene = Synthetic();
+  std::vector<uint8_t> image(w * h, 95);
+  for (int i = 0; i < h; ++i) image[i * w + 63] = 135;
+  for (int i = 0; i < w; ++i) image[48 * w + i] = 135;
+  for (auto& v : scene.views) {
+    v.image = {image.data(), w, h, w, PixelFormat::kGray8};
+    v.camera.T_cw[3] = 0;
+    v.prior = {depth.data(), nullptr, nullptr, nullptr, w, h};
+  }
+  for (bool external : {false, true}) {
+    auto o = GpuTestOptions();
+    o.patchmatch_iterations = 1;
+    o.geometric_iterations = 0;
+    o.planar_prior = false;
+    o.apd_taps = 9;
+    o.use_external_prior = o.external_prior_apd = external;
+    o.apd_center_weight = 1.f;
+    Reconstructor engine;
+    for (bool cross : {false, true}) {
+      o.center_cross = cross;
+      Result result;
+      ASSERT_TRUE(bool(engine.Initialize(o)));
+      ASSERT_TRUE(bool(engine.Reconstruct(scene, result)));
+      for (int i : {19 * w + 63, 48 * w + 26}) {
+        EXPECT_EQ(result.maps[0].depth[i] > 0.f, cross);
+        if (cross) EXPECT_LT(result.maps[0].cost[i], 1.e-3f);
+      }
+    }
+  }
+}
+
+TEST(Gpu, ExtendedPropagationIsStableAcrossStreamsOnOddSizes) {
+  auto scene = Synthetic();
+  std::vector<float> depth(127 * 97, 2.f);
+  std::vector<uint8_t> edge(depth.size(), 0);
+  for (int y = 0; y < 97; ++y) edge[y * 127 + 65] = 255;
+  for (auto& v : scene.views) v.prior = {depth.data(), nullptr, nullptr, edge.data(), 127, 97};
+  auto o = GpuTestOptions();
+  o.use_external_prior = o.external_prior_apd = o.center_cross = o.adaptive_propagation = true;
+  o.spherical_refinement = true;
+  o.apd_taps = 13;
+  o.min_scale_size = 80;
+  o.geometric_iterations = 1;
+  o.gpu_streams = 1;
+  Reconstructor engine;
+  Result one, two;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, one)));
+  o.gpu_streams = 2;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, two)));
+  ASSERT_GT(one.statistics.valid_pixels, 0u);
+  ASSERT_EQ(one.maps.size(), two.maps.size());
+  for (size_t i = 0; i < one.maps.size(); ++i) {
+    EXPECT_EQ(one.maps[i].depth, two.maps[i].depth);
+    EXPECT_EQ(one.maps[i].normal, two.maps[i].normal);
+    EXPECT_EQ(one.maps[i].cost, two.maps[i].cost);
+  }
 }
 
 TEST(Gpu, GeometryDoesNotReseedConvergedEdgePlanes) {

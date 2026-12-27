@@ -6,7 +6,7 @@
 namespace acmmp::io {
 // One list keeps YAML names, command-line overrides and replay metadata in sync.
 template <typename Fusion, typename Visitor>
-void FusionFields(Fusion& f, Visitor visit, bool include_v3 = true) {
+void FusionFields(Fusion& f, Visitor visit, bool include_v3 = true, bool include_v4 = true) {
 #define FIELD(name) visit(#name, f.name)
   FIELD(min_view_cos);
   FIELD(max_depth_grad_rel);
@@ -32,6 +32,18 @@ void FusionFields(Fusion& f, Visitor visit, bool include_v3 = true) {
     FIELD(decouple_support_dedup);
     FIELD(dedup_cell_scale);
     FIELD(dedup_normal_deg);
+  }
+  if (include_v4) {
+    FIELD(joint_consistency);
+    FIELD(joint_normal_deg);
+    FIELD(joint_min_score);
+    FIELD(joint_weak_min_score);
+    FIELD(reliability_max_var);
+    FIELD(visibility_conflicts);
+    FIELD(visibility_all_views);
+    FIELD(conflict_depth_ratio);
+    FIELD(strong_conflict_views);
+    FIELD(weak_conflict_views);
   }
 #undef FIELD
 }

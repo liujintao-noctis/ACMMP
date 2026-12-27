@@ -8,21 +8,23 @@ int main(int argc, char** argv) {
   using namespace acmmp;
   try {
     if (argc == 1 || std::string(argv[1]) == "--help") {
-      std::cout << "acmmp_reconstruct --input DIR --output NEW_DIR [--config YAML] [--cpu-threads "
-                   "N] [--gpu-streams N] [--gpu-memory-mb N] [--host-memory-mb N] [--profile FILE] "
-                   "[--max-size N] "
-                   "[--device N] [--save-cost 1] [--priors DIR] [--fusion-mode 0|1] "
-                   "[--edge-aware-prior 0|1] [--low-light-clahe 0|1] [--use-external-prior 0|1] "
-                   "[--ext-edge-mask 0|1] [--ext-completion 0|1] [--ext-weight F] [--ext-apd 0|1] "
-                   "[--apd-taps 9|13|25] [--apd-trigger-cost F] [--apd-min-conf F] "
-                   "[--apd-plane-rel F] [--apd-num-anchors N] [--apd-max-radius N] "
-                   "[--apd-strong-var F] [--apd-center-weight F] [--ext-low-tex-var F] "
-                   "[--ext-cost-thresh F] [--ext-diffuse 0|1] [--ext-protect-converged 0|1]\n"
-                   "ACMMP DIR\n"
-                   "Use 9 or 13 taps for soft-gated APD. 25 preserves legacy APD (default).\n"
-                   "Prior protection defaults on for 9/13-tap APD and off otherwise.\n"
-                   "--max-size 0 preserves input resolution (default). Use 2..65535 to cap "
-                   "the long edge. At most four pyramid levels.\n";
+      std::cout
+          << "acmmp_reconstruct --input DIR --output NEW_DIR [--config YAML] [--cpu-threads "
+             "N] [--gpu-streams N] [--gpu-memory-mb N] [--host-memory-mb N] [--profile FILE] "
+             "[--max-size N] "
+             "[--device N] [--save-cost 1] [--priors DIR] [--fusion-mode 0|1] "
+             "[--edge-aware-prior 0|1] [--low-light-clahe 0|1] [--use-external-prior 0|1] "
+             "[--ext-edge-mask 0|1] [--ext-completion 0|1] [--ext-weight F] [--ext-apd 0|1] "
+             "[--apd-taps 9|13|25] [--apd-trigger-cost F] [--apd-min-conf F] "
+             "[--apd-plane-rel F] [--apd-num-anchors N] [--apd-max-radius N] "
+             "[--apd-strong-var F] [--apd-center-weight F] [--ext-low-tex-var F] "
+             "[--ext-cost-thresh F] [--ext-diffuse 0|1] [--ext-protect-converged 0|1] "
+             "[--center-cross 0|1] [--adaptive-propagation 0|1] [--spherical-refinement 0|1]\n"
+             "ACMMP DIR\n"
+             "Use 9 or 13 taps for soft-gated APD. 25 preserves legacy APD (default).\n"
+             "Prior protection defaults on for 9/13-tap APD and off otherwise.\n"
+             "--max-size 0 preserves input resolution (default). Use 2..65535 to cap "
+             "the long edge. At most four pyramid levels.\n";
       return argc == 1 ? 1 : 0;
     }
     std::map<std::string, std::string> args;
@@ -96,6 +98,11 @@ int main(int argc, char** argv) {
       options.external_prior_diffuse = io::ParseFlag(get("--ext-diffuse"));
     if (args.count("--ext-protect-converged"))
       io::SetPriorProtection(options, io::ParseFlag(get("--ext-protect-converged")));
+    if (args.count("--center-cross")) options.center_cross = io::ParseFlag(get("--center-cross"));
+    if (args.count("--adaptive-propagation"))
+      options.adaptive_propagation = io::ParseFlag(get("--adaptive-propagation"));
+    if (args.count("--spherical-refinement"))
+      options.spherical_refinement = io::ParseFlag(get("--spherical-refinement"));
     if (!args.empty()) throw std::invalid_argument(args.begin()->first);
     options.scratch_directory = output;
     options.diagnostics_directory = output + "/intermediate";

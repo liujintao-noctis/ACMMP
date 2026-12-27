@@ -25,9 +25,10 @@ decltype(auto) DispatchApd(int taps, F launch) {
 }
 
 template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
-bool CanLaunchUpdate(const Device& device, int width, int height, CudaTile tile,
+bool CanLaunchUpdate(const Device& device, int width, int height, CudaTile tile, bool extended,
                      size_t shared_bytes = 0) {
-  const auto kernel = UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps>;
+  const auto kernel = extended ? UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, true>
+                               : UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, false>;
   cudaFuncAttributes attributes{};
   CUDA_TRY(cudaFuncGetAttributes(&attributes, kernel));
   if (tile.Threads() > attributes.maxThreadsPerBlock ||
@@ -51,9 +52,11 @@ UpdateLaunch PlanPatchMatchLaunch(const Device& device, const Options& options, 
       !FitsCudaLaunch(device.launch, kFullTile, width, height, 2,
                       kMedianTaps * kFilterThreads * sizeof(float)))
     throw Status{Error::kResource, "plane filter exceeds the limits of " + device.name, "allocate"};
+  const bool extended =
+      options.center_cross || options.adaptive_propagation || options.spherical_refinement;
   auto fits = [&](CudaTile tile) {
-    return (min_sources > 8 || CanLaunchUpdate<8>(device, width, height, tile)) &&
-           (max_sources <= 8 || CanLaunchUpdate<32>(device, width, height, tile));
+    return (min_sources > 8 || CanLaunchUpdate<8>(device, width, height, tile, extended)) &&
+           (max_sources <= 8 || CanLaunchUpdate<32>(device, width, height, tile, extended));
   };
   CudaTile tile = preferred.tile;
   if (!fits(tile)) {
@@ -71,24 +74,26 @@ UpdateLaunch PlanPatchMatchLaunch(const Device& device, const Options& options, 
   if (use_shared_gray && tile.width % 2 == 0 && min_sources <= 8 &&
       options.patch_size == kSharedPatchSize && options.radius_increment == kSharedPatchIncrement) {
     const int taps = options.external_prior_apd ? options.apd_taps : 0;
-    const size_t weight_bytes = taps == 9 || taps == 13 ? ReferenceWeightBytes(tile) : 0;
+    const size_t weight_bytes =
+        taps == 9 || taps == 13 ? ReferenceWeightBytes(tile, options.center_cross) : 0;
     const size_t bytes = options.use_external_prior ? ReferenceTileExtBytes(tile) + weight_bytes
                                                     : ReferenceTileBytes(tile);
     const bool ok = options.use_external_prior
                         ? DispatchApd(taps,
                                       [&](auto t) {
                                         return CanLaunchUpdate<8, true, true, decltype(t)::value>(
-                                            device, width, height, tile, bytes);
+                                            device, width, height, tile, extended, bytes);
                                       })
-                        : CanLaunchUpdate<8, true>(device, width, height, tile, bytes);
+                        : CanLaunchUpdate<8, true>(device, width, height, tile, extended, bytes);
     if (ok) result.reference_shared_bytes = bytes;
   }
   return result;
 }
 
-void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& job, int iterations,
-                      bool upsample, bool reject_unsupported, UpdateLaunch update, cudaStream_t s,
-                      cudaEvent_t upsampled) {
+template <bool Extended>
+static void LaunchPass(Inputs* d, Buffers b, PatchMatchParams params, const Job& job,
+                       int iterations, bool upsample, bool reject_unsupported, UpdateLaunch update,
+                       cudaStream_t s, cudaEvent_t upsampled) {
   const auto& ref = job.lenses[0];
   const size_t n = size_t(ref.width) * ref.height;
   dim3 block(kFullTile.width, kFullTile.height);
@@ -112,7 +117,7 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
   // These immutable buffers belong to this stream slot and survive depth-cache
   // invalidation. The temporary APD interior map is only used while building anchors.
   if (!job.reuse_reference) {
-    ComputeReferencePatchStats<<<grid, block, 0, s>>>(d, params);
+    ComputeReferencePatchStats<Extended><<<grid, block, 0, s>>>(d, params);
     CUDA_TRY(cudaGetLastError());
   }
   if (!job.reuse_reference && params.apd_taps && b.apd_anchors) {
@@ -131,10 +136,10 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
   auto initialize = [&](auto mask) {
     constexpr bool masked = decltype(mask)::value;
     if (params.num_images <= 9)
-      InitializePlanes<8, masked>
+      InitializePlanes<8, masked, Extended>
           <<<grid, block, 0, s>>>(d, b, params, job.initial != nullptr, protect);
     else
-      InitializePlanes<32, masked>
+      InitializePlanes<32, masked, Extended>
           <<<grid, block, 0, s>>>(d, b, params, job.initial != nullptr, protect);
   };
   if (guided)
@@ -158,14 +163,14 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
         constexpr bool prior = decltype(ext)::value;
         constexpr int pattern = decltype(taps)::value;
         if (params.num_images <= 9 && update.reference_shared_bytes)
-          UpdatePlanes<8, true, prior, pattern>
+          UpdatePlanes<8, true, prior, pattern, Extended>
               <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
                                                                                 color, protect);
         else if (params.num_images <= 9)
-          UpdatePlanes<8, false, prior, pattern>
+          UpdatePlanes<8, false, prior, pattern, Extended>
               <<<update_grid, update_block, 0, s>>>(d, b, params, it, color, protect);
         else
-          UpdatePlanes<32, false, prior, pattern>
+          UpdatePlanes<32, false, prior, pattern, Extended>
               <<<update_grid, update_block, 0, s>>>(d, b, params, it, color, protect);
       };
       if (params.use_ext_prior)
@@ -199,7 +204,7 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
   }
   if (diffuse) {
     DispatchApd(params.apd_taps, [&](auto taps) {
-      DiffuseWeakTexPlanes<decltype(taps)::value><<<grid, block, 0, s>>>(d, b, params);
+      DiffuseWeakTexPlanes<decltype(taps)::value, Extended><<<grid, block, 0, s>>>(d, b, params);
     });
     CUDA_TRY(cudaGetLastError());
   }
@@ -207,5 +212,16 @@ void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& 
     RejectUnsupported<<<(n + 255) / 256, 256, 0, s>>>(d, b, params, n, reject_unsupported);
     CUDA_TRY(cudaGetLastError());
   }
+}
+
+// Keep the old specialization free of optional matching branches. Even a dead
+// runtime path can change fast-math contraction and alter a later random walk.
+void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& job, int iterations,
+                      bool upsample, bool reject_unsupported, UpdateLaunch update, cudaStream_t s,
+                      cudaEvent_t upsampled) {
+  auto launch = params.center_cross || params.adaptive_propagation || params.spherical_refinement
+                    ? LaunchPass<true>
+                    : LaunchPass<false>;
+  launch(d, b, params, job, iterations, upsample, reject_unsupported, update, s, upsampled);
 }
 }  // namespace acmmp::detail

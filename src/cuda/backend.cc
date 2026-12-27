@@ -290,7 +290,10 @@ class Engine final : public Backend {
                               use_apd ? o.apd_taps : 0,
                               o.apd_trigger_cost,
                               o.apd_min_conf,
-                              use_ext && o.external_prior_diffuse};
+                              use_ext && o.external_prior_diffuse,
+                              o.center_cross,
+                              o.adaptive_propagation,
+                              o.spherical_refinement};
       w.inputs.Record(s);
       const bool reject_unsupported = job.final_level && job.round == o.geometric_iterations &&
                                       (job.pass != Pass::Photo || !job.run_delaunay);

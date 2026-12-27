@@ -51,7 +51,48 @@ __device__ __forceinline__ int FindNearCandidate(const float* costs, int width, 
   return best.y * width + best.x;
 }
 
-template <int Capacity, bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0>
+// HPM-style extension: visit progressively more distant parts of an
+// unpromising sector. Read immutable snapshots only. The main update keeps
+// eight hypotheses, and evaluates the replacement on the target's own patch.
+__device__ int ExtendSector(int sector, int2 pt, int width, int height, int incumbent,
+                            const float* costs, const PatchMatchParams& params) {
+  constexpr int dx[8] = {-1, 0, 1, 0, -1, -1, 1, 1};
+  constexpr int dy[8] = {-1, -1, 1, 1, 1, 0, -1, 0};
+  int sx = dx[sector], sy = dy[sector];
+  int limit = min(48, params.apd_max_radius);
+  if (sx) limit = min(limit, sx < 0 ? pt.x : width - 1 - pt.x);
+  if (sy) limit = min(limit, sy < 0 ? pt.y : height - 1 - pt.y);
+  const int first = (sector & 1) ? 25 : 5;
+  if (limit < first) return incumbent;
+  const int center = pt.y * width + pt.x;
+  const int stride = sy * width + sx;
+  const bool guarded = params.ext_edge_mask && params.ext_meta;
+  float last = guarded ? params.ext_meta[center].z : 0.f;
+  if (guarded && (!(last > 0.f) || params.ext_meta[center].y > 0.f)) return incumbent;
+  float best = costs[incumbent];
+  int chosen = incumbent;
+  for (int r = 1; r <= limit; ++r) {
+    int q = center + r * stride;
+    if (guarded) {
+      const float4 m = params.ext_meta[q];
+      if (!(m.z > 0.f) || m.y > 0.f || fabsf(m.z - last) > params.ext_depth_edge_rel * last) break;
+      if (sx && sy && (params.ext_meta[q - sx].y > 0.f || params.ext_meta[q - sy * width].y > 0.f))
+        break;
+      last = m.z;
+    }
+    if (r < first || !(r & 1)) continue;
+    const float cost = costs[q];
+    if (cost < best) {
+      best = cost;
+      chosen = q;
+      if (cost < .05f) break;
+    }
+  }
+  return chosen;
+}
+
+template <int Capacity, bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0,
+          bool Extended = false>
 __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
                                    const cudaTextureObject_t* depths, const Lens* cameras,
                                    const float4* plane_hypotheses, const float* costs,
@@ -69,19 +110,33 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
 
   const int center = p.y * width + p.x;
   // Candidate order is also the tie order used when aggregating costs.
-  const int positions[8] = {FindNearCandidate<false, -1>(costs, width, height, p),
-                            FindFarCandidate<false, -1>(costs, width, height, p),
-                            FindNearCandidate<false, 1>(costs, width, height, p),
-                            FindFarCandidate<false, 1>(costs, width, height, p),
-                            FindNearCandidate<true, -1>(costs, width, height, p),
-                            FindFarCandidate<true, -1>(costs, width, height, p),
-                            FindNearCandidate<true, 1>(costs, width, height, p),
-                            FindFarCandidate<true, 1>(costs, width, height, p)};
+  int positions[8] = {FindNearCandidate<false, -1>(costs, width, height, p),
+                      FindFarCandidate<false, -1>(costs, width, height, p),
+                      FindNearCandidate<false, 1>(costs, width, height, p),
+                      FindFarCandidate<false, 1>(costs, width, height, p),
+                      FindNearCandidate<true, -1>(costs, width, height, p),
+                      FindFarCandidate<true, -1>(costs, width, height, p),
+                      FindNearCandidate<true, 1>(costs, width, height, p),
+                      FindFarCandidate<true, 1>(costs, width, height, p)};
   float cost_array[8][Capacity];
   for (int i = 0; i < 8; ++i) {
     if (positions[i] >= 0)
-      ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps>(
+      ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps, Extended>(
           images, cameras, p, plane_hypotheses[positions[i]], cost_array[i], params, tile);
+    if (Extended && positions[i] >= 0 && params.adaptive_propagation && costs[center] > .1f) {
+      const float threshold = 0.8f * expf(-float(iter * iter) / 90.f);
+      int good = 0, bad = 0;
+      for (int j = 0; j < params.num_images - 1; ++j) {
+        good += cost_array[i][j] < threshold;
+        bad += cost_array[i][j] > 1.2f;
+      }
+      if (!NeedsExtension(good, bad)) continue;
+      int extended = ExtendSector(i, p, width, height, positions[i], costs, params);
+      if (extended == positions[i]) continue;
+      positions[i] = extended;
+      ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps, Extended>(
+          images, cameras, p, plane_hypotheses[extended], cost_array[i], params, tile);
+    }
   }
 
   // Multi-hypothesis Joint View Selection
@@ -175,7 +230,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
   unsigned int support = 0;
   for (int i = 0; i < params.num_images - 1; ++i) {
     if (view_weights[i] == 0) continue;
-    float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps>(
+    float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended>(
         images[0], cameras[0], images[i + 1], cameras[i + 1], i + 1, p, plane_hypotheses[center],
         params, tile);
     if (ncc < 2.f) SetViewBit(support, i);
@@ -319,7 +374,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
     if (protect) best.photo = params.geom_consistency ? photo / weight_norm : cost_now;
   }
 
-  RefinePlane<CachedGray, UseExtPrior, ApdTaps>(
+  RefinePlane<CachedGray, UseExtPrior, ApdTaps, Extended>(
       images, depths, cameras, &plane_hypotheses_now, &depth_now, &best, &state, view_weights,
       weight_norm, prior_planes, plane_masks, &restricted_cost, support, p, params, tile, protect,
       ext_alpha, ext_z, ext_plane);

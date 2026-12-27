@@ -73,7 +73,7 @@ __device__ int NearestConvergedPlane(const Lens& c, const Buffers& b, const Patc
   return nearest;
 }
 
-template <int ApdTaps>
+template <int ApdTaps, bool Extended>
 __global__ void DiffuseWeakTexPlanes(Inputs* src, Buffers b, PatchMatchParams p) {
   const int2 pt =
       make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
@@ -113,9 +113,9 @@ __global__ void DiffuseWeakTexPlanes(Inputs* src, Buffers b, PatchMatchParams p)
     float2 pixel;
     float projected;
     if (flat && !ProjectInsideSource(world, src->cameras[j], pixel, projected)) continue;
-    old_cost += BilateralNccCost<false, true, ApdTaps>(
+    old_cost += BilateralNccCost<false, true, ApdTaps, Extended>(
         src->images[0], c, src->images[j], src->cameras[j], j, photo_pixel, old_plane, p);
-    const float cost = BilateralNccCost<false, true, ApdTaps>(
+    const float cost = BilateralNccCost<false, true, ApdTaps, Extended>(
         src->images[0], c, src->images[j], src->cameras[j], j, photo_pixel, candidate, p);
     if (cost < 2.f) SetViewBit(support, j - 1);
     new_cost += cost;

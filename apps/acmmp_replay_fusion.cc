@@ -24,6 +24,10 @@ struct ReplayOptions {
   bool reverse = false;
 };
 
+bool UsesFusionV4(const Options& o) {
+  return o.fusion_mode == 1 && (o.fusion.joint_consistency || o.fusion.visibility_conflicts);
+}
+
 bool UsesFusionV3(const Options& o) {
   const auto& f = o.fusion;
   return o.fusion_mode == 1 &&
@@ -39,7 +43,7 @@ bool UsesFusionV2(const Options& o) {
   return o.fusion_mode == 1 && (f.min_view_cos > 0 || f.max_depth_grad_rel > 0 ||
                                 f.high_cost_thresh > 0 || f.max_free_space_violation_ratio > 0 ||
                                 f.weak_tex_max_rel_depth_error > o.max_relative_depth_error ||
-                                f.prior_completion || UsesFusionV3(o));
+                                f.prior_completion || UsesFusionV3(o) || UsesFusionV4(o));
 }
 
 std::string Flag(std::string field) {
@@ -242,7 +246,8 @@ void WriteFusionSummary(const fs::path& dir, const Options& o, const Statistics&
   if (!UsesFusionV2(o)) return;
   file << "cost_views" << int(cost_views) << "prior_views" << int(o.fusion.priors.size());
   io::FusionFields(
-      o.fusion, [&](const char* key, auto value) { file << key << value; }, UsesFusionV3(o));
+      o.fusion, [&](const char* key, auto value) { file << key << value; }, UsesFusionV3(o),
+      UsesFusionV4(o));
 }
 
 void ReplayFusion(const ReplayOptions& run) {
@@ -379,7 +384,8 @@ void ReplayFusion(const ReplayOptions& run) {
   stats.total_ms = Ms(start);
   writer.Finish(stats);
   WriteFusionSummary(run.output, o, stats, cost_views);
-  std::cout << (UsesFusionV3(o)   ? "Weighted v3"
+  std::cout << (UsesFusionV4(o)   ? "Weighted v4"
+                : UsesFusionV3(o) ? "Weighted v3"
                 : UsesFusionV2(o) ? "Weighted v2"
                                   : "F0")
             << " points=" << stats.points << " fusion_ms=" << stats.fusion_ms

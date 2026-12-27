@@ -8,8 +8,8 @@ constexpr int kSharedPatchIncrement = 2;
 constexpr int kSharedSide = 2 * kGrayHalo / kSharedPatchIncrement + 1;
 constexpr int kSharedTapCount = kSharedSide * kSharedSide;
 
-constexpr size_t ReferenceWeightBytes(CudaTile block) {
-  return sizeof(float) * block.width * block.height * kSharedTapCount;
+constexpr size_t ReferenceWeightBytes(CudaTile block, bool cross) {
+  return sizeof(float) * block.width * block.height * (kSharedTapCount + (cross ? kCrossTaps : 0));
 }
 
 constexpr size_t ReferenceTileBytes(CudaTile block) {

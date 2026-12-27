@@ -28,14 +28,19 @@ void ValidateOptions(const Options& o) {
         f.max_plane_dist_m >= 0.f && std::isfinite(f.max_plane_dist_m) &&
         f.weak_tex_max_var >= 0.f && std::isfinite(f.weak_tex_max_var) &&
         f.dedup_cell_scale >= 0.f && std::isfinite(f.dedup_cell_scale) &&
-        f.dedup_normal_deg >= 0.f && f.dedup_normal_deg <= 90.f &&
-        (!f.decouple_support_dedup || f.dedup_normal_deg > 0.f)))
+        f.dedup_normal_deg >= 0.f && f.dedup_normal_deg <= 90.f && angle(f.joint_normal_deg) &&
+        f.joint_min_score >= 0.f && f.joint_min_score < 1.f && f.joint_weak_min_score >= 0.f &&
+        f.joint_weak_min_score < 1.f && f.reliability_max_var >= 0.f &&
+        std::isfinite(f.reliability_max_var) && f.conflict_depth_ratio > 0.f &&
+        f.conflict_depth_ratio < 1.f && views(f.strong_conflict_views) &&
+        views(f.weak_conflict_views) && (!f.decouple_support_dedup || f.dedup_normal_deg > 0.f)))
     throw Status{Error::kInvalidArgument, "invalid weighted fusion parameters", "initialize"};
   if (o.device_id < 0 || o.cpu_threads < 0 || o.gpu_streams < 0 || o.gpu_memory_budget_mb < 0 ||
       o.gpu_memory_reserve_mb < 0 || o.host_memory_budget_mb <= 0 || o.max_image_size > 65535 ||
       o.max_image_size < 0 || o.max_image_size == 1 || o.min_scale_size < 2 || o.patch_size < 3 ||
       o.patch_size % 2 == 0 || o.patch_size > 255 || o.radius_increment < 1 ||
       o.radius_increment >= o.patch_size ||
+      (o.center_cross && (o.patch_size != 11 || o.radius_increment != 2)) ||
       !(o.sigma_spatial > 0 && o.sigma_color > 0 &&
         std::isfinite(o.sigma_color + o.sigma_spatial)) ||
       o.top_k < 0 || o.top_k > 32 || o.patchmatch_iterations < 1 ||
@@ -52,8 +57,7 @@ void ValidateOptions(const Options& o) {
       !(o.max_normal_angle_deg >= 0 && o.max_normal_angle_deg <= 180.f &&
         std::isfinite(o.max_normal_angle_deg)) ||
       o.min_free_space_violations < 0 || o.min_free_space_violations > 32 ||
-      !(o.free_space_ratio > 0 && o.free_space_ratio < 0.9f &&
-        std::isfinite(o.free_space_ratio)) ||
+      !(o.free_space_ratio > 0 && o.free_space_ratio < 0.9f && std::isfinite(o.free_space_ratio)) ||
       !(o.external_prior_weight >= 0 && o.external_prior_weight <= 1.f &&
         o.external_prior_low_tex_var > 0 && o.external_prior_cost_thresh >= 0 &&
         o.external_prior_cost_thresh <= 2.f && o.external_prior_depth_sigma_rel > 0 &&

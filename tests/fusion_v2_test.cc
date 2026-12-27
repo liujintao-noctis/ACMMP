@@ -83,6 +83,137 @@ struct Rig : ResultSink {
   }
 };
 
+TEST(FusionV4, JointScoreUsesRadiansAndOnlySupportingSources) {
+  Rig r(3);
+  auto& f = r.o.fusion;
+  f.joint_consistency = true;
+  // Two identical votes give exp(-200 * .002 - 10 * .05) = .40657.
+  for (int i : {1, 2}) r.Set(i, 2.004f, {std::sin(.05f), 0, -std::cos(.05f)});
+  r.Set(3, 0);
+  f.joint_weak_min_score = .406f;
+  EXPECT_EQ(r.Run(), 1u);
+  f.joint_weak_min_score = .407f;
+  EXPECT_EQ(r.Run(), 0u);
+  f.reliability_max_var = 0;
+  EXPECT_EQ(r.Run(), 1u);
+  f.joint_normal_deg = 2;
+  EXPECT_EQ(r.Run(), 0u);
+  f.joint_consistency = false;
+  EXPECT_EQ(r.Run(), 1u);
+}
+
+TEST(FusionV4, JointScoreRejectsInvalidNormalsAndChecksDecoupledVotes) {
+  Rig r(2);
+  auto& f = r.o.fusion;
+  f.decouple_support_dedup = f.robust_3d_fusion = f.joint_consistency = true;
+  r.Set(1, 2.f, {});
+  EXPECT_EQ(r.Run(), 0u);
+  r.Set(1, 2.012f);
+  r.Set(2, 2.012f);
+  EXPECT_EQ(r.Run(), 0u);
+  f.joint_weak_min_score = .25f;
+  ASSERT_EQ(r.Run(), 1u);
+  r.Set(0, 2.f, {});
+  EXPECT_EQ(r.Run(), 0u);
+}
+
+TEST(FusionV4, PixelRoundTripUsesTheMeasuredRay) {
+  Rig r(2, 3);
+  for (int i : {1, 2}) r.frames[i].lens.t[0] = .005f;
+  auto& f = r.o.fusion;
+  f.joint_consistency = true;
+  // Projection u=0.25 samples the nearest pixel at u=0. Other errors
+  // vanish, so each vote is exp(-0.25), not one.
+  f.joint_weak_min_score = .78f;
+  EXPECT_EQ(r.Run(), 0u);
+  f.joint_weak_min_score = .77f;
+  EXPECT_EQ(r.Run(), 1u);
+}
+
+TEST(FusionV4, ConflictAndScoreAreIndependentOfLegacyFusion) {
+  Rig r(2);
+  r.o.fusion_mode = 0;
+  r.Set(1, 2.014f, {1, 0, 0});
+  r.Set(2, 2.014f, {1, 0, 0});
+  ASSERT_EQ(r.Run(), 1u);
+  auto before = r.points;
+  r.o.fusion.joint_consistency = r.o.fusion.visibility_conflicts = true;
+  ASSERT_EQ(r.Run(), 1u);
+  EXPECT_EQ(before.front().xyz, r.points.front().xyz);
+  EXPECT_EQ(before.front().normal, r.points.front().normal);
+  EXPECT_EQ(before.front().rgb, r.points.front().rgb);
+}
+
+TEST(FusionV4, TwoTexturedConflictsRejectWeakReferenceButNotOcclusions) {
+  Rig r(4, 2);
+  r.o.fusion.visibility_conflicts = true;
+  for (int i : {3, 4}) {
+    r.frames[i].color.at<cv::Vec3b>(0, 1) = {250, 250, 250};
+    r.Set(i, 2.03f);
+  }
+  EXPECT_EQ(r.Run(), 0u);
+  r.Set(4, 1.f);
+  EXPECT_EQ(r.Run(), 1u);
+  r.Set(4, 0.f);
+  EXPECT_EQ(r.Run(), 1u);
+  r.Set(4, 2.03f);
+  r.frames[0].color.at<cv::Vec3b>(0, 1) = {250, 250, 250};
+  EXPECT_EQ(r.Run(), 1u);
+}
+
+TEST(FusionV4, UnpairedCamerasMayVetoButNeverSupport) {
+  Rig r(4, 2);
+  r.refs[0].resize(2);
+  r.o.fusion.visibility_conflicts = true;
+  for (int i : {3, 4}) {
+    r.frames[i].color.at<cv::Vec3b>(0, 1) = {250, 250, 250};
+    r.Set(i, 2.03f);
+  }
+  EXPECT_EQ(r.Run(), 1u);
+  r.o.fusion.visibility_all_views = true;
+  EXPECT_EQ(r.Run(), 0u);
+  r.Set(4, 2.f);
+  EXPECT_EQ(r.Run(), 1u);
+  r.Set(2, 0.f);
+  EXPECT_EQ(r.Run(), 0u);
+}
+
+TEST(FusionV4, WeakConflictsRequireBetterEvidence) {
+  Rig r(6);
+  for (int i = 3; i <= 6; ++i) r.Set(i, 2.04f);
+  r.o.fusion.visibility_conflicts = true;
+  EXPECT_EQ(r.Run(), 1u);  // Equal costs.
+  r.maps[0].cost.setTo(.2f);
+  EXPECT_EQ(r.Run(), 0u);
+  r.maps[4].cost.release();
+  EXPECT_EQ(r.Run(), 1u);
+  r.o.fusion.weak_conflict_views = 3;
+  EXPECT_EQ(r.Run(), 0u);
+  r.o.fusion_mode = 0;
+  EXPECT_EQ(r.Run(), 1u);
+}
+
+TEST(FusionV4, DisabledByDefaultAndValidatedFromYaml) {
+  Rig r(2);
+  auto& f = r.o.fusion;
+  EXPECT_FALSE(f.joint_consistency || f.visibility_conflicts);
+  cv::FileStorage config(
+      "%YAML:1.0\n---\nfusion:\n  joint_consistency: true\n  joint_min_score: 0.22\n"
+      "  visibility_conflicts: true\n  strong_conflict_views: 3\n  conflict_depth_ratio: 0.015\n",
+      cv::FileStorage::READ | cv::FileStorage::MEMORY);
+  io::ReadFusionConfig(config["fusion"], f);
+  EXPECT_TRUE(f.joint_consistency && f.visibility_conflicts);
+  EXPECT_EQ(f.strong_conflict_views, 3);
+  EXPECT_FLOAT_EQ(f.joint_min_score, .22f);
+  EXPECT_FLOAT_EQ(f.conflict_depth_ratio, .015f);
+  EXPECT_NO_THROW(ValidateOptions(r.o));
+  f.weak_conflict_views = 0;
+  EXPECT_THROW(ValidateOptions(r.o), Status);
+  f.weak_conflict_views = 4;
+  f.joint_min_score = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_THROW(ValidateOptions(r.o), Status);
+}
+
 TEST(FusionV2, LegacyModeIgnoresWeightedGates) {
   Rig r(2);
   r.o.fusion_mode = 0;

@@ -1,7 +1,31 @@
 #pragma once
 #include "patchmatch/matching_cost.cuh"
+#include "patchmatch/refinement_math.h"
 
 namespace acmmp::detail {
+__device__ float LocalDepthRadius(const Lens* cameras, int2 p, float depth,
+                                  const PatchMatchParams& params, const float* weights) {
+  const float u = (p.x - cameras[0].K[2]) / cameras[0].K[0];
+  const float v = (p.y - cameras[0].K[5]) / cameras[0].K[4];
+  float mass = 0.f, motion = 0.f;
+  for (int j = 0; j < params.num_images - 1; ++j) {
+    if (weights[j] <= 0.f) continue;
+    const auto& pair = params.pairs[j];
+    const float* r = pair.rotation;
+    const auto& c = cameras[j + 1];
+    float sensitivity = ProjectionSensitivitySquared(
+        r[0] * u + r[1] * v + r[2], r[3] * u + r[4] * v + r[5], r[6] * u + r[7] * v + r[8],
+        pair.translation, c.K[0], c.K[4], depth);
+    if (!(sensitivity > 0.f && isfinite(sensitivity))) continue;
+    mass += weights[j];
+    motion += weights[j] * sensitivity;
+  }
+  // Only narrow the search when the selected views constrain depth.
+  const float limit = .02f * depth;
+  const float pixels = params.geom_consistency ? .75f : 1.5f;
+  return motion > 0.f ? fminf(limit, pixels * sqrtf(mass / motion)) : limit;
+}
+
 __device__ __forceinline__ float ExtPriorFactor(float alpha, float ext_z, float4 ext_plane,
                                                   float cand_z, float4 cand_plane,
                                                   const PatchMatchParams& params) {
@@ -14,7 +38,7 @@ __device__ __forceinline__ float ExtPriorFactor(float alpha, float ext_z, float4
   return (1.f - alpha) + alpha * (0.25f + 0.75f * g);
 }
 
-template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0>
+template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false>
 __device__ void RefinePlane(const cudaTextureObject_t* images,
                             const cudaTextureObject_t* depth_images, const Lens* cameras,
                             float4* plane_hypothesis, float* depth, MatchScore* best,
@@ -64,11 +88,30 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
     plane_hypothesis_rand = GenerateRandomNormal(cameras[0], p, rand_state, *depth);
   }
 
-  const float lo = fmaxf(params.depth_min, (1 - perturbation) * (*depth));
-  const float hi = fminf(params.depth_max, (1 + perturbation) * (*depth));
+  float lo = fmaxf(params.depth_min, (1 - perturbation) * (*depth));
+  float hi = fminf(params.depth_max, (1 + perturbation) * (*depth));
+  if (Extended && params.spherical_refinement) {
+    float radius = LocalDepthRadius(cameras, p, *depth, params, view_weights);
+    lo = fmaxf(lo, *depth - radius);
+    hi = fminf(hi, *depth + radius);
+  }
   float depth_perturbed = lo + curand_uniform(rand_state) * (hi - lo);
-  float4 plane_hypothesis_perturbed =
-      GeneratePerturbedNormal(cameras[0], p, *plane_hypothesis, rand_state, perturbation * M_PI);
+  float4 plane_hypothesis_perturbed;
+  if (Extended && params.spherical_refinement) {
+    // Same three draws as Euler perturbation. Concentrate around the current
+    // normal and reduce the angular step on geometric consistency passes.
+    float a = curand_uniform(rand_state);
+    float b = curand_uniform(rand_state);
+    float azimuth = curand_uniform(rand_state) * (2.f * float(M_PI));
+    float angle = (a - b) * (params.geom_consistency ? .025f : .06f);
+    auto n = SphericalStep(*plane_hypothesis, angle, azimuth);
+    NormalizeVec3(&n);
+    plane_hypothesis_perturbed =
+        Vec3DotVec3(n, GetViewDirection(cameras[0], p, 1.f)) < 0.f ? n : *plane_hypothesis;
+  } else {
+    plane_hypothesis_perturbed =
+        GeneratePerturbedNormal(cameras[0], p, *plane_hypothesis, rand_state, perturbation * M_PI);
+  }
 
   // The sixth candidate is the unperturbed external plane. All proposals and
   // the incumbent use the same sampled sources, multiplicities and normalization.
@@ -85,7 +128,7 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
     unsigned int valid_views = 0;
     for (int j = 0; j < params.num_images - 1; ++j) {
       if (view_weights[j] > 0) {
-        float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps>(
+        float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended>(
             images[0], cameras[0], images[j + 1], cameras[j + 1], j + 1, p, temp_plane_hypothesis,
             params, tile);
         if (ncc < 2.f) SetViewBit(valid_views, j);

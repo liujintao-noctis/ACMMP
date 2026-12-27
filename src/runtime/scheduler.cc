@@ -62,6 +62,11 @@ std::string WorkloadKey(const Scene& scene, const Options& o,
   for (int parameter : {o.patch_size, o.radius_increment, o.top_k, o.planar_prior ? 1 : 0,
                         o.patchmatch_iterations, o.geometric_iterations, levels, int(refs.size())})
     append(parameter);
+  if (o.center_cross || o.adaptive_propagation || o.spherical_refinement) {
+    append(o.center_cross);
+    append(o.adaptive_propagation);
+    append(o.spherical_refinement);
+  }
   for (size_t i = 0; i < refs.size(); ++i) {
     for (int level = 0; level < levels; ++level) {
       const auto camera = ScaleCamera(scene.views[i].camera, pyramids[i].EdgeAt(level));

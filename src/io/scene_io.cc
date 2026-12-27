@@ -237,6 +237,9 @@ void LoadReconstructionConfig(const fs::path& path, Options& o, OutputOptions& f
   FIELD(mvs, external_prior_weight);
   FIELD(mvs, external_prior_low_tex_var);
   FIELD(mvs, external_prior_cost_thresh);
+  FIELD(mvs, center_cross);
+  FIELD(mvs, adaptive_propagation);
+  FIELD(mvs, spherical_refinement);
   FIELD(mvs, external_prior_depth_sigma_rel);
   FIELD(mvs, external_prior_angle_sigma_deg);
   FIELD(mvs, external_prior_depth_edge_rel);
