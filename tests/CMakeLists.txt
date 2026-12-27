@@ -21,6 +21,8 @@ if(ACMMP_BUILD_TOOLS)
     if(have_python_modules EQUAL 0)
       add_test(NAME Tools.EvaluateReconstruction
                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/evaluate_reconstruction_test.py")
+      add_test(NAME Tools.CompareLossless
+               COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_compare_lossless.py")
     endif()
   endif()
 endif()
