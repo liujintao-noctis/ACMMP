@@ -29,7 +29,9 @@ bool CanLaunchUpdate(const Device& device, int width, int height, CudaTile tile,
                      size_t shared_bytes = 0, bool compact_protected = false) {
   auto kernel = extended ? UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, true>
                          : UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, false>;
-  if (compact_protected) kernel = UpdatePlanes<8, true, true, 9, false, true>;
+  if (compact_protected)
+    kernel = extended ? UpdatePlanes<8, true, true, 9, true, true>
+                      : UpdatePlanes<8, true, true, 9, false, true>;
   cudaFuncAttributes attributes{};
   CUDA_TRY(cudaFuncGetAttributes(&attributes, kernel));
   if (tile.Threads() > attributes.maxThreadsPerBlock ||
@@ -89,9 +91,10 @@ UpdateLaunch PlanPatchMatchLaunch(const Device& device, const Options& options, 
     if (ok) {
       result.reference_shared_bytes = bytes;
       result.compact_protected_apd_update =
-          preferred.compact_protected_apd_update && !extended && options.use_external_prior &&
-          taps == 9 && ProtectConverged(options) &&
-          CanLaunchUpdate<8>(device, width, height, tile, false, bytes, true);
+          preferred.compact_protected_apd_update &&
+          (!extended || tile.Threads() == kFastStencilThreads) &&
+          SupportsCompactUpdate(options, device.major, device.minor) &&
+          CanLaunchUpdate<8>(device, width, height, tile, extended, bytes, true);
     }
   }
   return result;
@@ -184,7 +187,7 @@ static void LaunchPass(Inputs* d, Buffers b, PatchMatchParams params, const Job&
       // Delaunay passes and references with more than eight sources.
       if (update.compact_protected_apd_update && protect && !params.planar_prior &&
           params.apd_taps == 9 && params.num_images <= 9) {
-        UpdatePlanes<8, true, true, 9, false, true>
+        UpdatePlanes<8, true, true, 9, Extended, true>
             <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
                                                                               color, true);
       } else if (params.use_ext_prior)

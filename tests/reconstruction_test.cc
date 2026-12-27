@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <numeric>
@@ -557,6 +559,32 @@ TEST(Api, Errors) {
 #ifndef ACMMP_HAS_CUDA
   EXPECT_EQ(Error::kNoDevice, r.Reconstruct(Synthetic(), v).code);
 #endif
+}
+
+TEST(PatchMatch, CompactUpdateOnlyUsesValidatedCombinations) {
+  Options o;
+  o.use_external_prior = o.external_prior_apd = o.ext_protect_converged = true;
+  o.apd_taps = 9;
+  EXPECT_TRUE(SupportsCompactUpdate(o, 8, 6));
+  o.center_cross = true;
+  EXPECT_FALSE(SupportsCompactUpdate(o, 6, 1));
+  o.adaptive_propagation = true;
+  EXPECT_TRUE(SupportsCompactUpdate(o, 6, 1));
+  EXPECT_FALSE(SupportsCompactUpdate(o, 6, 0));
+  EXPECT_FALSE(SupportsCompactUpdate(o, 8, 6));
+  o.spherical_refinement = true;
+  EXPECT_FALSE(SupportsCompactUpdate(o, 6, 1));
+  o.spherical_refinement = false;
+  for (bool* field :
+       {&o.use_external_prior, &o.external_prior_apd, &o.ext_protect_converged, &o.center_cross}) {
+    *field = false;
+    EXPECT_FALSE(SupportsCompactUpdate(o, 6, 1));
+    *field = true;
+  }
+  for (int taps : {13, 25}) {
+    o.apd_taps = taps;
+    EXPECT_FALSE(SupportsCompactUpdate(o, 6, 1));
+  }
 }
 
 TEST(Api, RejectsInvalidFinalIterationCounts) {
@@ -1461,6 +1489,98 @@ Scene TenViews() {
   }
   return s;
 }
+TEST(Gpu, ProtectedExtendedApdMatchesOriginalBytes) {
+  auto scene = TenViews();
+  constexpr int w = 127, h = 97;
+  std::vector<float> depth(w * h, 2.f);
+  std::vector<uint8_t> edge(w * h), gray(w * h);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const int i = y * w + x;
+      edge[i] = x == 76 ? 255 : 0;
+      if (x > 76) depth[i] += .4f;
+      gray[i] = x < 23 ? 100 : 96 + (i * 71 + y * 31) % (x < 46 ? 7 : 47);
+    }
+  }
+  // Exercise both capacity paths in one level, including a view with no prior.
+  for (auto& v : scene.views) {
+    v.image = {gray.data(), w, h, w, PixelFormat::kGray8};
+    if (v.view_id != 3) v.prior = {depth.data(), nullptr, nullptr, edge.data(), w, h};
+    if (v.view_id != 2) v.source_view_ids.resize(v.view_id == 1 ? 4 : 8);
+  }
+  Options o;
+  PerformanceOptions performance;
+  io::OutputOptions output;
+  auto config = std::filesystem::path(__FILE__).parent_path().parent_path() / "config" /
+                "indoor_p1_apd_v4_fast.yaml";
+  io::LoadPatchMatchConfig(config, o, output, &performance);
+  o.min_scale_size = 80;
+  Reconstructor engine;
+  Result ref, fast;
+  ASSERT_FALSE(performance.compact_protected_apd_update);
+  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, ref)));
+  performance.compact_protected_apd_update = true;
+  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, fast)));
+  ASSERT_EQ(fast.statistics.levels.size(), 2u);
+  ASSERT_EQ(fast.statistics.problems, ref.statistics.problems);
+  ASSERT_GT(ref.statistics.valid_pixels, 0u);
+  ASSERT_EQ(fast.maps.size(), scene.views.size());
+  ASSERT_EQ(fast.maps.size(), ref.maps.size());
+  auto same = [](const auto& a, const auto& b) {
+    ASSERT_EQ(a.size(), b.size());
+    ASSERT_FALSE(a.empty());
+    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])), 0);
+  };
+  for (size_t i = 0; i < ref.maps.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(fast.maps[i].view_id, ref.maps[i].view_id);
+    same(fast.maps[i].depth, ref.maps[i].depth);
+    same(fast.maps[i].normal, ref.maps[i].normal);
+    same(fast.maps[i].cost, ref.maps[i].cost);
+  }
+  ASSERT_EQ(fast.points.size(), ref.points.size());
+  ASSERT_FALSE(ref.points.empty());
+  for (size_t i = 0; i < ref.points.size(); ++i) {
+    same(fast.points[i].xyz, ref.points[i].xyz);
+    same(fast.points[i].normal, ref.points[i].normal);
+    EXPECT_EQ(fast.points[i].rgb, ref.points[i].rgb);
+  }
+}
+
+TEST(Gpu, ProtectedExtendedApdPartialTiles) {
+  // A single column in the last SM61 tile and an odd number of rows. Keep
+  // this case small enough for instrumenting every launch in both streams.
+  auto scene = Synthetic();
+  std::vector<float> depth(127 * 97, 2.f);
+  for (auto& view : scene.views) view.prior = {depth.data(), nullptr, nullptr, nullptr, 127, 97};
+  auto o = GpuTestOptions();
+  o.max_image_size = 33;
+  o.gpu_streams = 2;
+  o.use_external_prior = o.external_prior_apd = o.external_prior_diffuse = true;
+  o.external_prior_edge_mask = false;
+  o.center_cross = o.adaptive_propagation = true;
+  o.external_prior_low_tex_var = 2000.f;
+  o.apd_num_anchors = 8;
+  o.apd_taps = 9;
+  o.patchmatch_iterations = o.geometric_iterations = 2;
+  PerformanceOptions performance;
+  performance.compact_protected_apd_update = true;
+  Reconstructor engine;
+  ASSERT_TRUE(bool(engine.Initialize(o, performance)));
+  Result result;
+  auto status = engine.Reconstruct(scene, result);
+  ASSERT_TRUE(bool(status)) << status.message;
+  ASSERT_EQ(result.maps.size(), scene.views.size());
+  EXPECT_GT(result.statistics.valid_pixels, 0u);
+  for (const auto& map : result.maps) {
+    EXPECT_EQ(map.camera.width, 33u);
+    EXPECT_EQ(map.camera.height, 25u);
+    for (float value : map.cost) ASSERT_TRUE(std::isfinite(value));
+  }
+}
+
 TEST(Gpu, MoreThanEightSourcesAndNoPrior) {
   const auto s = TenViews();
   auto o = GpuTestOptions();

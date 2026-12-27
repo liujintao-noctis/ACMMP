@@ -7,6 +7,8 @@ constexpr int kSharedPatchSize = 2 * kGrayHalo + 1;
 constexpr int kSharedPatchIncrement = 2;
 constexpr int kSharedSide = 2 * kGrayHalo / kSharedPatchIncrement + 1;
 constexpr int kSharedTapCount = kSharedSide * kSharedSide;
+// The extended specialization uses a constant stride between tap planes.
+constexpr int kFastStencilThreads = 256;
 
 constexpr size_t ReferenceWeightBytes(CudaTile block, bool cross) {
   return sizeof(float) * block.width * block.height * (kSharedTapCount + (cross ? kCrossTaps : 0));
@@ -29,6 +31,7 @@ struct ReferenceTile {
   int2 origin{};
   int stride = 0;
   const float* weights = nullptr;
+  int anchor_count = 0;
 
   template <bool Cached>
   __device__ __forceinline__ float Sample(cudaTextureObject_t ref, int2 pixel) const {

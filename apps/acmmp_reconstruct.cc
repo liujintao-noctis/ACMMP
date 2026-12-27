@@ -19,7 +19,8 @@ int main(int argc, char** argv) {
              "[--apd-plane-rel F] [--apd-num-anchors N] [--apd-max-radius N] "
              "[--apd-strong-var F] [--apd-center-weight F] [--ext-low-tex-var F] "
              "[--ext-cost-thresh F] [--ext-diffuse 0|1] [--ext-protect-converged 0|1] "
-             "[--center-cross 0|1] [--adaptive-propagation 0|1] [--spherical-refinement 0|1]\n"
+             "[--center-cross 0|1] [--adaptive-propagation 0|1] [--spherical-refinement 0|1] "
+             "[--compact-protected-apd-update 0|1]\n"
              "ACMMP DIR\n"
              "Use 9 or 13 taps for soft-gated APD. 25 preserves legacy APD (default).\n"
              "Prior protection defaults on for 9/13-tap APD and off otherwise.\n"
@@ -77,6 +78,9 @@ int main(int argc, char** argv) {
       options.external_prior_completion = io::ParseFlag(get("--ext-completion"));
     if (args.count("--ext-apd"))
       options.external_prior_apd = io::ParseFlag(get("--ext-apd"));
+    if (args.count("--compact-protected-apd-update"))
+      performance.compact_protected_apd_update =
+          io::ParseFlag(get("--compact-protected-apd-update"));
     num("--apd-taps", options.apd_taps);
     num("--apd-num-anchors", options.apd_num_anchors);
     num("--apd-max-radius", options.apd_max_radius);

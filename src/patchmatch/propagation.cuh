@@ -101,7 +101,10 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
                                    float4* prior_planes, unsigned int* plane_masks, const int2 p,
                                    const PatchMatchParams params, const int iter,
                                    const ReferenceTile& tile, bool protect_converged) {
-  const bool protect = CompactProtected || (UseExtPrior && protect_converged);
+  // Preserve the original runtime geometry path for extended updates. Folding
+  // this flag into a constant changes fast-math rounding on SM61.
+  const bool protect = (CompactProtected && !Extended) || (UseExtPrior && protect_converged);
+  constexpr bool fast_stencil = Extended && CompactProtected;
   int width = cameras[0].width;
   int height = cameras[0].height;
   if (p.x >= width || p.y >= height) {
@@ -119,9 +122,10 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
                       FindNearCandidate<true, 1>(costs, width, height, p),
                       FindFarCandidate<true, 1>(costs, width, height, p)};
   float cost_array[8][Capacity];
+  unsigned replacements = 0;
   for (int i = 0; i < 8; ++i) {
     if (positions[i] >= 0)
-      ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps, Extended>(
+      ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps, Extended, fast_stencil>(
           images, cameras, p, plane_hypotheses[positions[i]], cost_array[i], params, tile);
     if (Extended && positions[i] >= 0 && params.adaptive_propagation && costs[center] > .1f) {
       const float threshold = 0.8f * expf(-float(iter * iter) / 90.f);
@@ -134,8 +138,20 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
       int extended = ExtendSector(i, p, width, height, positions[i], costs, params);
       if (extended == positions[i]) continue;
       positions[i] = extended;
-      ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps, Extended>(
-          images, cameras, p, plane_hypotheses[extended], cost_array[i], params, tile);
+      if constexpr (fast_stencil)
+        replacements |= 1u << i;
+      else
+        ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps, Extended>(
+            images, cameras, p, plane_hypotheses[extended], cost_array[i], params, tile);
+    }
+  }
+  if constexpr (fast_stencil) {
+    // A sector reads only its own score and the immutable snapshot. Group
+    // sparse retries across lanes, keeping the original slots and tie order.
+    for (; replacements; replacements &= replacements - 1) {
+      const int i = __ffs(replacements) - 1;
+      ComputeSourceCosts<CachedGray, UseExtPrior, ApdTaps, Extended, true>(
+          images, cameras, p, plane_hypotheses[positions[i]], cost_array[i], params, tile);
     }
   }
 
@@ -234,7 +250,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
   unsigned int support = 0;
   for (int i = 0; i < params.num_images - 1; ++i) {
     if (view_weights[i] == 0) continue;
-    float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended>(
+    float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended, fast_stencil>(
         images[0], cameras[0], images[i + 1], cameras[i + 1], i + 1, p, plane_hypotheses[center],
         params, tile);
     if (ncc < 2.f) SetViewBit(support, i);

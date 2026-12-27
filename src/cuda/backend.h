@@ -30,6 +30,15 @@ inline bool ProtectConverged(const Options& o) {
   return o.ext_protect_converged &&
          (o.ext_protect_legacy || (o.external_prior_apd && o.apd_taps < 25));
 }
+// The launch planner separately checks shared memory and the per-view
+// dispatch excludes Delaunay, missing priors and more than eight sources.
+inline bool SupportsCompactUpdate(const Options& o, int major, int minor) {
+  if (!o.use_external_prior || !o.external_prior_apd || o.apd_taps != 9 || !ProtectConverged(o))
+    return false;
+  if (o.spherical_refinement) return false;
+  if (!o.center_cross && !o.adaptive_propagation) return true;
+  return major == 6 && minor == 1 && o.center_cross && o.adaptive_propagation;
+}
 
 #ifdef __CUDACC__
 #define ACMMP_MATCH_POLICY __host__ __device__

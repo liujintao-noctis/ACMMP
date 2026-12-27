@@ -69,17 +69,18 @@ __device__ __forceinline__ float ExtTapWeightCached(const PatchMatchParams& p, f
 
 // Every hypothesis at a pixel reuses the same bilateral factors and prior mask.
 // Keep each tap contiguous across the block. Each lane reads only its own writes.
-template <bool Extended>
+template <bool Extended, bool FastStencil>
 __device__ __forceinline__ void CacheCenterWeights(ReferenceTile& tile, float* storage,
                                                    const PatchMatchParams& params, const Lens& c,
                                                    int2 p) {
   if (p.x >= c.width || p.y >= c.height) return;
   const int index = p.y * c.width + p.x;
+  if constexpr (FastStencil) tile.anchor_count = __ldg(params.apd_anchors + index).x;
   const float center = params.reference[index].x;
   const float4 meta = params.ext_meta[index];
   float* weights = storage + threadIdx.y * blockDim.x + threadIdx.x;
   tile.weights = weights;
-  const int stride = blockDim.x * blockDim.y;
+  const int stride = FastStencil ? kFastStencilThreads : blockDim.x * blockDim.y;
 #pragma unroll 1
   for (int i = -kGrayHalo; i <= kGrayHalo; i += kSharedPatchIncrement) {
 #pragma unroll
@@ -155,13 +156,26 @@ __global__ void ComputeReferencePatchStats(Inputs* src, PatchMatchParams p) {
   square *= inv;
   p.reference[y * c.width + x] = make_float4(center, inv, sum, hi > lo ? square - sum * sum : 0.f);
 }
-template <bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false>
+
+// In the original shared 6x6 stencil on SM61, the x product rounds before
+// the y multiply-add. Unrolling the six taps can reverse this contraction.
+// Keep it explicit so the compiler can reuse each x product down the column.
+__device__ __forceinline__ float2 WarpStencilTap(const float* H, int2 p) {
+  const float z = __fmaf_rn(H[7], p.y, __fmul_rn(H[6], p.x)) + H[8];
+  const float u = __fmaf_rn(H[1], p.y, __fmul_rn(H[0], p.x)) + H[2];
+  const float v = __fmaf_rn(H[4], p.y, __fmul_rn(H[3], p.x)) + H[5];
+  return make_float2(u / z, v / z);
+}
+
+template <bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false,
+          bool FastStencil = false>
 __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Lens ref_camera,
                                   const cudaTextureObject_t src_image, const Lens src_camera,
                                   int source, const int2 p, const float4 plane_hypothesis,
                                   const PatchMatchParams params, const ReferenceTile& tile = {}) {
   const float cost_max = 2.0f;
   constexpr bool compact = ApdTaps == 9 || ApdTaps == 13;
+  static_assert(!FastStencil || (CachedGray && UseExtPrior && ApdTaps == 9 && Extended));
   const int radius = CachedGray && compact ? kGrayHalo : params.patch_size / 2;
   const int increment = CachedGray && compact ? kSharedPatchIncrement : params.radius_increment;
 
@@ -205,16 +219,16 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
         float sum_src_src_row = 0.0f;
         float sum_ref_src_row = 0.0f;
 
-        // A full six-tap row would exceed the SM61 register budget of a two-block launch.
-        constexpr int kUnroll = CachedGray && compact ? 2 : 1;
+        constexpr int kUnroll = FastStencil ? kSharedSide : (CachedGray && compact ? 2 : 1);
 #pragma unroll kUnroll
         for (int j = -radius; j < radius + 1; j += increment) {
           const int2 ref_pt = make_int2(p.x + i, p.y + j);
           float weight;
           if constexpr (CachedGray && compact) {
             const int tap = (i + radius) / increment * kSharedSide + (j + radius) / increment;
-            weight = tile.weights[tap * blockDim.x * blockDim.y];
-            if (weight < 0.f) continue;
+            weight = FastStencil ? tile.weights[tap * kFastStencilThreads]
+                                 : tile.weights[tap * blockDim.x * blockDim.y];
+            if (!FastStencil && weight < 0.f) continue;
           } else if constexpr (UseExtPrior) {
             float mask;
             if constexpr (CachedGray) {
@@ -226,8 +240,13 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
             if (mask == 0.f) continue;
           }
           const float ref_pix = tile.Sample<CachedGray>(ref_image, ref_pt);
-          const float2 src_pt = WarpPixelToSource(H, ref_pt);
+          const float2 src_pt =
+              FastStencil ? WarpStencilTap(H, ref_pt) : WarpPixelToSource(H, ref_pt);
           const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
+          // Issue independent texture fetches before consuming the per-tap mask.
+          // A rejected tap contributes to neither the moments nor the extrema.
+          if constexpr (FastStencil)
+            if (weight < 0.f) continue;
           src_lo = fminf(src_lo, src_pix);
           src_hi = fmaxf(src_hi, src_pix);
 
@@ -251,7 +270,8 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
           const float ref = tile.Sample<CachedGray>(ref_image, q);
           float weight;
           if constexpr (CachedGray && compact) {
-            weight = tile.weights[(kSharedTapCount + k) * blockDim.x * blockDim.y];
+            weight = FastStencil ? tile.weights[(kSharedTapCount + k) * kFastStencilThreads]
+                                 : tile.weights[(kSharedTapCount + k) * blockDim.x * blockDim.y];
             if (weight < 0.f) continue;
           } else {
             if constexpr (UseExtPrior) {
@@ -291,7 +311,7 @@ __device__ float BilateralNccCost(const cudaTextureObject_t ref_image, const Len
     } else if constexpr (compact) {
       // Calls can be divergent (invalid warps, subset of selected views, border tiles).
       // Vote only among callers. Empty warps skip all per-anchor addressing and sampling.
-      const int apd_cnt = __ldg(params.apd_anchors + index).x;
+      const int apd_cnt = FastStencil ? tile.anchor_count : __ldg(params.apd_anchors + index).x;
       const bool skip = apd_cnt == 0 || var_ref >= params.ext_low_tex_var ||
                         center_cost <= params.apd_trigger_cost;
       if (__all_sync(__activemask(), skip)) return center_cost;
@@ -359,12 +379,13 @@ __device__ float InitialCostAndSupport(const cudaTextureObject_t* images, const 
   }
 }
 
-template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false>
+template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false,
+          bool FastStencil = false>
 __device__ void ComputeSourceCosts(const cudaTextureObject_t* images, const Lens* cameras,
                                    const int2 p, const float4 plane_hypothesis, float* cost_vector,
                                    const PatchMatchParams params, const ReferenceTile& tile) {
   for (int i = 1; i < params.num_images; ++i) {
-    cost_vector[i - 1] = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended>(
+    cost_vector[i - 1] = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended, FastStencil>(
         images[0], cameras[0], images[i], cameras[i], i, p, plane_hypothesis, params, tile);
   }
 }
