@@ -193,6 +193,24 @@ struct PerformanceOptions {
   bool cache_apd_references = false;
 };
 
+// Passed separately so applications built against SDK 3.0 keep their original layouts.
+struct AccuracyOptions {
+  // Raise the measured joint-score threshold for one or two sources when their
+  // depths disagree with confident, aligned Options::fusion.priors. Zero disables.
+  float joint_prior_penalty = 0.f;
+  // Estimate joint-score rejection on well-supported measurements. Allow a
+  // bounded multi-view bonus only if the joint test rejects over two thirds.
+  bool adaptive_joint_score = false;
+  // A high-coverage camera may veto weak texture for a depth gap above
+  // this fraction of measured Z, up to free_space_ratio. Zero disables.
+  float high_coverage_conflict_depth_ratio = 0.f;
+
+  bool NeedsJointSample() const {
+    return adaptive_joint_score || high_coverage_conflict_depth_ratio > 0.f;
+  }
+  bool Enabled() const { return joint_prior_penalty > 0.f || NeedsJointSample(); }
+};
+
 struct ViewStatistics {
   uint32_t view_id = 0;
   int source_count = 0, initial_top_k = 0;

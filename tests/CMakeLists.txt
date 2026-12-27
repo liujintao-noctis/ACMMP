@@ -23,6 +23,9 @@ if(ACMMP_BUILD_TOOLS)
                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/evaluate_reconstruction_test.py")
       add_test(NAME Tools.CompareLossless
                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_compare_lossless.py")
+      add_test(NAME Tools.AccuracyReplay
+               COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/accuracy_replay_test.py"
+                       "$<TARGET_FILE:acmmp_replay_fusion>")
     endif()
   endif()
 endif()

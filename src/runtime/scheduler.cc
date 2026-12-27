@@ -4,6 +4,7 @@
 #include <fstream>
 #include <opencv2/imgproc.hpp>
 #include <sstream>
+#include <utility>
 
 #include "build_profile.h"
 #include "core/reconstruction_internal.h"
@@ -430,8 +431,15 @@ void DeliverDepthMaps(const Scene& scene, const std::vector<Frame>& frames,
 }  // namespace
 void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statistics& stats,
                        const std::atomic<bool>& cancel, const PerformanceOptions& performance) {
+  RunReconstruction(scene, std::move(o), sink, stats, cancel, performance, {});
+}
+
+void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statistics& stats,
+                       const std::atomic<bool>& cancel, const PerformanceOptions& performance,
+                       const AccuracyOptions& accuracy) {
   auto start = Clock::now();
   auto refs = ValidateScene(scene, o);
+  if (accuracy.joint_prior_penalty > 0.f) ValidateJointPriors(scene, o);
   stats.views.resize(scene.views.size());
   int count = refs.size(), levels = 0, sources = 0, edge = 0;
   int min_sources = int(refs.front().size());
@@ -544,7 +552,7 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
   stats.output_ms = Ms(start);
   auto before = stats.output_ms;
   start = Clock::now();
-  FuseDepthMaps(frames, previous->data, refs, o, *pool, sink, stats, cancel);
+  FuseDepthMaps(frames, previous->data, refs, o, *pool, sink, stats, cancel, accuracy);
   stats.fusion_ms = Ms(start) - (stats.output_ms - before);
   Cancelled(cancel);
 }

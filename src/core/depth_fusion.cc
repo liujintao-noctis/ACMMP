@@ -192,6 +192,8 @@ struct FusionPass {
   const std::vector<XYZ>& centers;
   const Options& o;
   FusionStage pass;
+  const AccuracyOptions& accuracy;
+  const JointScoreSample& calibration;
   const Occupancy* occupied = nullptr;
   const float* conflict_limits = nullptr;
   const Options::FusionOptions& f = o.fusion;
@@ -231,17 +233,23 @@ struct FusionPass {
   bool VisibilityRejected(int i, int x, int y, XYZ p, int j, int u, int v, float projected,
                           int& strong_conflicts, int& weak_conflicts) const {
     float measured = maps[j].depth.at<float>(v, u);
-    if (!(projected < measured * (1.f - f.conflict_depth_ratio))) return false;
+    // A large gap can be a different layer at an occlusion boundary. In
+    // that case keep the ordinary multi-camera conflict requirement.
+    const float ratio = accuracy.high_coverage_conflict_depth_ratio;
+    const bool single = ratio > 0.f && calibration.high_coverage[j] &&
+                        projected < measured * (1.f - ratio) &&
+                        projected >= measured * (1.f - o.free_space_ratio);
+    if (!single && !(projected < measured * (1.f - f.conflict_depth_ratio))) return false;
     XYZ a = p - centers[i], b = p - centers[j];
     constexpr float cos80 = 0.17364818f;
     if (a.dot(b) < cos80 * std::sqrt(a.dot(a) * b.dot(b))) return false;
     if (!WeakTexture(frames[j].color, u, v, f.reliability_max_var))
-      return ++strong_conflicts >= f.strong_conflict_views;
+      return single || ++strong_conflicts >= f.strong_conflict_views;
     // A weak source has to be more reliable. Missing costs or a tie do not
     // establish that ordering. Here a lower matching cost is better.
     if (!maps[i].cost.empty() && !maps[j].cost.empty() &&
         maps[j].cost.at<float>(v, u) < maps[i].cost.at<float>(y, x))
-      return ++weak_conflicts >= f.weak_conflict_views;
+      return single || ++weak_conflicts >= f.weak_conflict_views;
     return false;
   }
 
@@ -710,18 +718,48 @@ struct FusionPass {
     return true;
   }
 
+  // Compare each measurement with its own camera's prior, in camera Z.
+  // Subpixel samples use the same discrete ray as color, cost and occupancy.
+  float PriorPenalty(const Observation* obs, int count) const {
+    const int sources = count - 1;
+    constexpr float kMaxRelativeDifference = .04f;
+    float disagreement = 0.f;
+    for (int k = 0; k < count; ++k) {
+      const auto& a = obs[k];
+      const auto& p = f.priors[a.view];
+      const auto& lens = frames[a.view].lens;
+      const float z = p.depth[a.pixel], confidence = p.confidence[a.pixel];
+      if (!(z > 0.f && z >= lens.depth_min && z <= lens.depth_max && confidence > 0.f &&
+            confidence <= 1.f))
+        continue;
+      const float difference = std::abs(z / a.z - 1.f);
+      disagreement +=
+          std::min(1.f, difference / kMaxRelativeDifference) * std::min(1.f, 3.f * confidence);
+    }
+    return accuracy.joint_prior_penalty * disagreement / (count * sources);
+  }
+
   bool Estimate(const Observation* obs, int count, int required, Candidate& result) const {
     const auto& ref = obs[0];
     float joint_sum = 0.f;
     if (joint) {
       // Reduce only the votes left after the coupled path's occupancy recheck.
       for (int k = 1; k < count; ++k) joint_sum += obs[k].joint_score;
-      if (joint_sum <= (count - 1) * std::min(f.joint_min_score, f.joint_weak_min_score))
-        return false;
+      const int sources = count - 1;
+      // Both the early bound and the texture-specific gate must use the
+      // same score, including after a source was claimed earlier in the strip.
+      if (calibration.support_cap > 1.f && sources > 1)
+        joint_sum *= std::sqrt(std::min(float(sources), calibration.support_cap));
+      if (joint_sum <= sources * std::min(f.joint_min_score, f.joint_weak_min_score)) return false;
       const auto& image = frames[ref.view].color;
       const int x = ref.pixel % image.cols, y = ref.pixel / image.cols;
       const bool flat = WeakTexture(image, x, y, f.reliability_max_var);
-      if (joint_sum <= (count - 1) * (flat ? f.joint_weak_min_score : f.joint_min_score))
+      const float threshold = flat ? f.joint_weak_min_score : f.joint_min_score;
+      if (joint_sum <= sources * threshold) return false;
+      // A prior can only veto a marginal result. Skip all prior reads for
+      // failed rays and for three or more independent source observations.
+      if (sources <= 2 && accuracy.joint_prior_penalty > 0.f &&
+          joint_sum <= sources * threshold * (1.f + PriorPenalty(obs, count)))
         return false;
       // The visibility veto depends only on the original reference ray and
       // immutable maps. Test it after the joint score discards weak matches,
@@ -828,6 +866,71 @@ struct FusionPass {
     return count > required && Estimate(obs, count, required, out);
   }
 };
+
+// Probe raw measured rays before occupancy, interpolation and any prior penalty.
+// Reuse Match so the geometric tests and the score have exactly the same units.
+JointScoreSample SampleJointScores(const std::vector<Frame>& frames, const std::vector<Maps>& maps,
+                                   const std::vector<XYZ>& centers, const Neighbors& refs,
+                                   Options o, const AccuracyOptions& accuracy,
+                                   const std::atomic<bool>& cancel) {
+  JointScoreSample result;
+  if (frames.empty()) return result;
+  result.high_coverage.resize(frames.size());
+  o.fusion.subpixel_match = false;
+  const AccuracyOptions off;
+  const JointScoreSample unadjusted;
+  const FusionPass raw{frames, maps, centers, o, FusionStage::kStandard, off, unadjusted};
+  constexpr size_t kSampleBudget = 16384;
+  const size_t per_view = std::max<size_t>(1, kSampleBudget / frames.size());
+  for (size_t i = 0; i < frames.size(); ++i) {
+    Cancelled(cancel);
+    if (refs[i].size() < 3) continue;
+    const auto& frame = frames[i];
+    const size_t first_position = result.positions;
+    const size_t first_passed = result.passed;
+    const size_t pixels = maps[i].depth.total();
+    const size_t step = (pixels + per_view - 1) / per_view;
+    // Stagger the position inside each stratum. A fixed offset would sample
+    // only one image column when step is a multiple of the image width.
+    uint32_t phase = 0;
+    for (size_t start = 0; start < pixels; start += step) {
+      ++result.positions;
+      phase += 0x9e3779b9u;
+      const size_t span = std::min(step, pixels - start);
+      const size_t pixel = start + ((uint64_t(phase) * span) >> 32);
+      const int x = pixel % frame.lens.width, y = pixel / frame.lens.width;
+      int hits[kMaxObservations - 1];
+      Observation obs[kMaxObservations];
+      std::fill_n(hits, refs[i].size(), -1);
+      const int need = raw.Match<true>(int(i), x, y, refs[i], hits, obs);
+      if (!need) continue;
+      int sources = 0;
+      float sum = 0.f;
+      for (size_t k = 0; k < refs[i].size(); ++k) {
+        if (hits[k] < 0) continue;
+        ++sources;
+        sum += obs[k + 1].joint_score;
+      }
+      if (sources < std::max(3, need)) continue;
+      const auto& f = o.fusion;
+      const bool flat = WeakTexture(frame.color, x, y, f.reliability_max_var);
+      ++result.eligible;
+      result.passed += sum > sources * (flat ? f.joint_weak_min_score : f.joint_min_score);
+    }
+    // Count holes and unsupported rays in the denominator. A small patch
+    // of good measurements cannot establish coverage for the whole camera.
+    const size_t positions = result.positions - first_position;
+    const size_t passed = result.passed - first_passed;
+    result.high_coverage[i] = positions >= 64 && 3 * passed >= positions;
+  }
+  // Require enough samples and positive evidence. When rejections outnumber
+  // passes by more than two to one, raise the effective source cap continuously.
+  if (accuracy.adaptive_joint_score && result.eligible >= 128 && result.passed >= 16) {
+    const float failures = float(result.eligible - result.passed);
+    result.support_cap = std::clamp(failures / (2.f * result.passed), 1.f, 4.f);
+  }
+  return result;
+}
 
 // Include geometry and appearance in ties, never a frame index or worker ID.
 bool Better(const Candidate& a, const Candidate& b) {
@@ -1107,13 +1210,14 @@ template <class Emit>
 void FuseIndependent(const std::vector<Frame>& frames, const std::vector<Maps>& maps,
                      const std::vector<XYZ>& centers, const Neighbors& refs, const Options& o,
                      ThreadPool& pool, Statistics& stats, const std::atomic<bool>& cancel,
-                     Emit emit) {
+                     const AccuracyOptions& accuracy, const JointScoreSample& sample, Emit emit) {
   const auto& f = o.fusion;
   std::vector<FusionPass> passes;
-  passes.push_back({frames, maps, centers, o, FusionStage::kStandard});
+  passes.push_back({frames, maps, centers, o, FusionStage::kStandard, accuracy, sample});
   if (f.weak_tex_max_rel_depth_error > o.max_relative_depth_error)
-    passes.push_back({frames, maps, centers, o, FusionStage::kWeak});
-  if (f.prior_completion) passes.push_back({frames, maps, centers, o, FusionStage::kPrior});
+    passes.push_back({frames, maps, centers, o, FusionStage::kWeak, accuracy, sample});
+  if (f.prior_completion)
+    passes.push_back({frames, maps, centers, o, FusionStage::kPrior, accuracy, sample});
 
   struct Tile {
     int view, start, end;
@@ -1262,6 +1366,14 @@ FusionStripPlan PlanFusionStrip(const Options& o, int width, int height, size_t 
 void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& maps,
                    const Neighbors& refs, const Options& o, ThreadPool& pool, ResultSink& sink,
                    Statistics& stats, const std::atomic<bool>& cancel) {
+  FuseDepthMaps(frames, maps, refs, o, pool, sink, stats, cancel, {});
+}
+
+void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& maps,
+                   const Neighbors& refs, const Options& o, ThreadPool& pool, ResultSink& sink,
+                   Statistics& stats, const std::atomic<bool>& cancel,
+                   const AccuracyOptions& accuracy, JointScoreSample* sample) {
+  ValidateAccuracyOptions(o, accuracy);
   std::vector<XYZ> cam_centers(frames.size());
   for (size_t i = 0; i < frames.size(); ++i) cam_centers[i] = CameraCenterWorld(frames[i].lens);
   std::vector<Point> batch;
@@ -1281,18 +1393,24 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
   for (const auto& list : refs)
     if (list.size() >= kMaxObservations)
       throw Status{Error::kInvalidArgument, "too many fusion sources", "fusion"};
-  if (weighted && (options.prior_completion || !options.priors.empty())) {
+  if (weighted &&
+      (options.prior_completion || accuracy.joint_prior_penalty > 0.f || !options.priors.empty())) {
     if (options.priors.size() != frames.size())
       throw Status{Error::kInvalidArgument, "wrong fusion prior count", "fusion"};
     for (size_t i = 0; i < frames.size(); ++i) {
       const auto& p = options.priors[i];
       if (int(p.width) != frames[i].lens.width || int(p.height) != frames[i].lens.height ||
+          (accuracy.joint_prior_penalty > 0.f && (!p.depth || !p.confidence)) ||
           (options.prior_completion && (!p.depth || !p.normal || !p.confidence || !p.edge)))
         throw Status{Error::kInvalidArgument, "missing or misaligned fusion prior", "fusion"};
     }
   }
+  JointScoreSample measured;
+  if (accuracy.NeedsJointSample())
+    measured = SampleJointScores(frames, maps, cam_centers, refs, o, accuracy, cancel);
+  if (sample) *sample = measured;
   if (weighted && options.decouple_support_dedup) {
-    FuseIndependent(frames, maps, cam_centers, refs, o, pool, stats, cancel,
+    FuseIndependent(frames, maps, cam_centers, refs, o, pool, stats, cancel, accuracy, measured,
                     [&](const Point& point) {
                       batch.push_back(point);
                       if (batch.size() == 65536) flush();
@@ -1304,18 +1422,24 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
   for (auto& map : maps) used.emplace_back(map.depth.total());
   std::vector<float> conflict_limits;
   if (weighted && options.visibility_conflicts && options.visibility_all_views) {
-    // At or beyond this Z even the farthest measured pixel cannot satisfy
-    // VisibilityRejected's strict < test. Use the same float multiplication.
+    // Prune only when neither the ordinary nor the single-camera veto
+    // can pass VisibilityRejected's strict < test, even at the farthest pixel.
     conflict_limits.resize(maps.size());
     pool.For(int(maps.size()), [&](int i) {
       Cancelled(cancel);
       double farthest;
       cv::minMaxLoc(maps[i].depth, nullptr, &farthest);
-      conflict_limits[i] = float(farthest) * (1.f - options.conflict_depth_ratio);
+      const float ratio = accuracy.high_coverage_conflict_depth_ratio;
+      const bool single =
+          ratio > 0.f && size_t(i) < measured.high_coverage.size() && measured.high_coverage[i];
+      const float eff_ratio =
+          single ? std::min(options.conflict_depth_ratio, ratio) : options.conflict_depth_ratio;
+      conflict_limits[i] = float(farthest) * (1.f - eff_ratio);
     });
   }
   auto run = [&](FusionStage pass) {
-    FusionPass fusion{frames, maps, cam_centers, o, pass, &used, conflict_limits.data()};
+    FusionPass fusion{frames, maps, cam_centers, o, pass, accuracy, measured, &used,
+                      conflict_limits.data()};
     const uint8_t stage = uint8_t(pass);
     for (size_t i = 0; i < frames.size(); ++i) {
       auto& f = frames[i];

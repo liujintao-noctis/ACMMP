@@ -48,8 +48,19 @@ void FusionFields(Fusion& f, Visitor visit, bool include_v3 = true, bool include
 #undef FIELD
 }
 
-inline void ReadFusionConfig(cv::FileNode node, Options::FusionOptions& f) {
+template <typename Accuracy, typename Visitor>
+void FusionAccuracyFields(Accuracy& a, Visitor visit) {
+  visit("joint_prior_penalty", a.joint_prior_penalty);
+  visit("adaptive_joint_score", a.adaptive_joint_score);
+  visit("high_coverage_conflict_depth_ratio", a.high_coverage_conflict_depth_ratio);
+}
+
+inline void ReadFusionConfig(cv::FileNode node, Options::FusionOptions& f,
+                             AccuracyOptions* accuracy = nullptr) {
   FusionFields(f, [&](const char* key, auto& field) { ReadConfigValue(node, key, field); });
+  if (accuracy)
+    FusionAccuracyFields(*accuracy,
+                         [&](const char* key, auto& field) { ReadConfigValue(node, key, field); });
 }
 
 inline void SetPriorProtection(Options& o, bool enabled) {
@@ -59,7 +70,8 @@ inline void SetPriorProtection(Options& o, bool enabled) {
 
 // Keep the reconstruction-only extension separate from the shared replay reader.
 inline void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions& output,
-                                 PerformanceOptions* performance = nullptr) {
+                                 PerformanceOptions* performance = nullptr,
+                                 AccuracyOptions* accuracy = nullptr) {
   LoadReconstructionConfig(path, o, output);
   cv::FileStorage file(path.string(), cv::FileStorage::READ);
   if (!file.isOpened()) throw std::runtime_error("cannot open config " + path.string());
@@ -79,6 +91,6 @@ inline void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions
     ReadConfigValue(mvs, "external_prior_protect_converged", enabled);
     SetPriorProtection(o, enabled);
   }
-  ReadFusionConfig(file["fusion"], o.fusion);
+  ReadFusionConfig(file["fusion"], o.fusion, accuracy);
 }
 }  // namespace acmmp::io
