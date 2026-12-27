@@ -21,7 +21,7 @@ install/bin/acmmp_reconstruct --input /path/to/selected --output /path/to/dense 
   --config install/share/acmmp/config/selection.yaml
 ```
 
-旧版目录输入和内存接口仍可使用。2.1.1 客户端在原接口上可继续使用。详见[选帧和融合说明](docs/ACMMP开发与使用说明.md#自动选帧和融合回放)及[稀疏输入示例](examples/select_from_memory.cc)。
+旧版目录输入和 `Initialize(options)` 仍可使用。SDK 3.0 扩展了 `View` 和 `Options`，2.x 客户端需要配套头文件重新编译并链接 `libacmmp.so.3`。详见[选帧和融合说明](docs/ACMMP开发与使用说明.md#自动选帧和融合回放)及[稀疏输入示例](examples/select_from_memory.cc)。
 
 ## 快速开始
 

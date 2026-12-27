@@ -1,3 +1,8 @@
+# 3.0.0
+
+* `View` 和 `Options` 增加先验及融合字段，动态库 SONAME 升至 3。2.x 二进制请继续配套使用 2.x 库，升级时更新 CMake 包版本并重新编译。保留单参数 `Initialize` 和默认 F0 融合。
+* 增加室内重建、加权融合与可选的 `PerformanceOptions` 重载。工具包新增 `acmmp_post_cloud`。
+
 # 2.1.1
 
 * 重建默认保留每张输入影像的分辨率。设置 `max_image_size` 或 `--max-size` 为正数可限制最长边，0 表示原图。

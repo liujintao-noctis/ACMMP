@@ -177,8 +177,8 @@ struct Options {
   bool spherical_refinement = false;
 };
 
-// Kept separate so an existing SDK caller can keep using the original
-// Options, Result and Statistics layouts and the one-argument Initialize.
+// The one-argument Initialize uses these defaults. View and Options grew
+// in SDK 3.0. Rebuild 2.x clients against the matching headers and library.
 struct PerformanceOptions {
   // Only the finest pyramid level. Zero inherits patchmatch_iterations.
   // Geometry can be disabled explicitly, so -1 is its inheritance sentinel.
