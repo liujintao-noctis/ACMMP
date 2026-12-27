@@ -186,8 +186,8 @@ struct PerformanceOptions {
   int final_geometric_iterations = -1;
   // Still deliver camera metadata to OnDepth but omit all three sample arrays.
   bool depth_metadata_only = false;
-  // Disable Delaunay and lower large-loop unrolling for the protected,
-  // shared-memory 9-tap APD update (standard non-extended path, <=8 sources).
+  // Reduce loop unrolling for protected, shared-memory 9-tap APD updates
+  // outside Delaunay passes (standard non-extended path, <=8 sources).
   bool compact_protected_apd_update = false;
   // Reuse immutable priors, patch statistics and anchors within each level.
   bool cache_apd_references = false;

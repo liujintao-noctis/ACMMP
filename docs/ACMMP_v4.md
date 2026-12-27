@@ -1,6 +1,6 @@
 # ACMMP v4 密集点云实验
 
-v4 仍输出 `ACMMP_model.ply`。新增算法默认关闭。启用前先确定输入图像、相机、配对图和先验分辨率，分别记录先验、深度估计、融合、评测的时间。历史配置继续使用旧的 CUDA 特化。使用 C++ SDK 的应用需要随更新后的 `Options` 头文件重新编译。
+v4 仍输出 `ACMMP_model.ply`。新增算法默认关闭。启用前先确定输入图像、相机、配对图和先验分辨率，分别记录先验、深度估计、融合、评测的时间。历史配置保留原有匹配策略，跨版本的 CUDA 浮点结果可能有差异。从 SDK 2.x 升级的应用需使用配套的 `View` 和 `Options` 头文件重新编译。
 
 ## 选定配置
 
@@ -9,16 +9,14 @@ v4 仍输出 `ACMMP_model.ply`。新增算法默认关闭。启用前先确定�
 以下示例中的 `SCENE` 为已有场景，`COLMAP_DIR` 为对应的稀疏模型，`OUT` 为独立的新实验目录，`BIN` 指向安装后的可执行程序目录。需要先配置模型代码和权重路径。没有稀疏模型时可改用 `--master-run` 指向同场景的原版深度和代价缓存。先验生成独立于 C++ YAML，必须保留对应参数。
 
 ```bash
-flock "$CACHE_ROOT/gpu0.lock" bash -c 'exec "$@"' _ \
-  "$PYBASE" tools/generate_priors.py --scene "$SCENE" --out "$OUT/priors" \
+python3 tools/generate_priors.py --scene "$SCENE" --out "$OUT/priors" \
   --mode da3_moge_fast --align local_affine --align-windows --local-grid 4x3 \
   --process-res 504 --chunk-size 4 --stride 2 --max-edge 1600 \
   --da3-model "$DA3_LARGE" --da3-repo "$DA3_REPO" \
   --moge-model "$MOGE_V1" --moge-repo "$MOGE_REPO" --moge-version 1 \
   --moge-max-edge 640 --moge-tokens 512 --colmap-dir "$COLMAP_DIR"
 
-flock "$CACHE_ROOT/gpu0.lock" bash -c 'exec "$@"' _ \
-  "$BIN/acmmp_reconstruct" --input "$SCENE" --output "$OUT/core" \
+"$BIN/acmmp_reconstruct" --input "$SCENE" --output "$OUT/core" \
   --config config/indoor_p1_apd_v4_core.yaml --priors "$OUT/priors" \
   --max-size 1600 --save-cost 1 --host-memory-mb 6144 --gpu-memory-mb 6144
 
@@ -26,7 +24,7 @@ flock "$CACHE_ROOT/gpu0.lock" bash -c 'exec "$@"' _ \
   --config config/indoor_p1_apd_v4_fusion.yaml --cpu-threads 6 --host-memory-mb 6144
 ```
 
-调整长边时同时修改 `--max-edge` 和 `--max-size`。3200 像素的稳健融合重放可以将主机内存预算改为 12288 MiB。共享主机上先执行约定的缓存环境初始化，提前准备模型文件，分别为每次推理与重建获取互斥锁。
+调整长边时同时修改 `--max-edge` 和 `--max-size`。3200 像素的稳健融合重放可以将主机内存预算改为 12288 MiB。共享设备上按本机约定设置缓存与 GPU 互斥锁。独立去重的外部排序可能需要较大的临时文件，优先使用 SDK 的 `scratch_directory`，未指定时使用 `TMPDIR`，两者都未设置时使用系统临时目录。指定的目录不可写会报错。
 
 ## 多视角几何筛选
 
@@ -63,7 +61,9 @@ flock "$CACHE_ROOT/gpu0.lock" bash -c 'exec "$@"' _ \
 
 `tools/generate_priors.py` 的 `--da3-model` 可指定本地 DA3 权重目录。使用 MoGe-2 时需同时指定 `--moge-version 2` 和含原生法向头的 `--moge-model`。组合模式沿用 DA3 深度与置信度，MoGe-2 输出相机坐标法向和辅助边缘。单独使用 MoGe 时仍按相机 Z 深度对齐稀疏点。
 
-`--align-windows` 对同一帧的各窗口预测分别对齐稀疏点，再按局部置信度、拟合残差与深度一致性进行合并。不同表面的冲突观测不会被等权平均。每个窗口至少需要 10 个有效锚点，缺乏锚点的预测不会投票。所有窗口均无锚点时，输出无效深度和零置信度，并在 `prior_report.json` 记录空的 `window_fits`。可提供 `--master-run` 作为稀疏点不足视图的锚点来源。
+通过 `--colmap-dir` 加载稀疏点时，优先按 `selection/mapping.csv` 中选中的图像 ID 匹配，否则按 `scene.json` 中的文件名匹配。COLMAP 读取阶段每个视图至少需要 20 个有效前方观测。缺少该视图的稀疏记录时，可提供 `--master-run` 作为锚点来源。先验工具不会覆盖同名输出，请为每次运行选择独立目录。
+
+`--align-windows` 对同一帧的各窗口预测分别对齐稀疏点，再按局部置信度、拟合残差与深度一致性进行合并。不同表面的冲突观测不会被等权平均。每个窗口至少需要 10 个有效锚点，缺乏锚点的预测不会投票。所有窗口均无锚点时，输出无效深度和零置信度，并在 `prior_report.json` 记录空的 `window_fits`。
 
 用 `--holdout-fraction 0.2 --holdout-seed 42` 独立验证拟合。各窗口使用相同的留出编号，验证时不会用留出深度估计权重。最终生产先验重新使用全部有效锚点。报告中的跨视图百分位统计对象是每张图的误差中位数。
 

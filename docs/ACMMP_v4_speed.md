@@ -15,7 +15,7 @@
 
 ```bash
 python3 tools/generate_priors.py --scene "$SCENE" --out "$PRIORS" \
-  --colmap-dir "$COLMAP" --mode da3_moge_fast --align local_affine \
+  --colmap-dir "$COLMAP" --mode da3_moge_fast --align local_affine --align-windows --local-grid 4x3 \
   --da3-repo "$DA3_REPO" --da3-model "$DA3_MODEL" \
   --moge-repo "$MOGE_REPO" --moge-model "$MOGE_MODEL" --moge-version 1 \
   --max-edge 1600 --process-res 504 --chunk-size 4 --stride 2 \
@@ -31,7 +31,7 @@ install/bin/acmmp_reconstruct --input "$SCENE" --priors "$PRIORS" --output "$OUT
 | `final_patchmatch_iterations` | 0 | 0 沿用各层公共次数。正值指定最细层每轮的传播和精修次数，可能改变点云 |
 | `final_geometric_iterations` | -1 | -1 沿用各层公共次数。非负值指定最细层的几何轮数，0 只做光度匹配。可能改变点云 |
 | `cache_apd_references` | false | 对有几何轮的紧凑 APD，在显存预算内保留每层的先验、窗口统计与锚点，不缓存正在优化的平面 |
-| `compact_protected_apd_update` | false | 对开启收敛保护、使用共享内存的九点 APD，减少更新内核中重复展开的几何评分指令并关闭 Delaunay。只用于至多八张源图的标准更新，排除扩展匹配（`center_cross` 或 `adaptive_propagation` 为 true 时不生效） |
+| `compact_protected_apd_update` | false | 对开启收敛保护、使用共享内存的九点 APD，减少更新内核中重复展开的几何评分指令。仅用于至多八张源图的非 Delaunay 更新。`center_cross`、`adaptive_propagation`、`spherical_refinement` 任一开启时不生效 |
 
 最细层覆盖也适用于只有一层的场景。每层重建结束时释放参考缓存，先保留原有工作区、纹理槽和安全余量，再按输入顺序装入能容纳的参考视图。首轮完成后才允许跨流复用。没有缓存空间时仍可用原有流内工作区计算。
 
