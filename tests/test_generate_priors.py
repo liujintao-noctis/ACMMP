@@ -103,6 +103,68 @@ class LocalAffineTest(unittest.TestCase):
                 gp.parse_grid(bad)
 
 
+class WindowAlignmentTest(unittest.TestCase):
+    def test_each_prediction_has_its_own_scale_and_shift(self):
+        view = make_view()
+        args = options("da3_analytic", "--align-windows", "--align", "affine",
+                       "--holdout-fraction", "0.2")
+        y, x = np.mgrid[:120, :160]
+        truth = (1. + x / 100 + y / 200).astype(np.float32)
+        anchors = (x[::5, ::5].ravel(), y[::5, ::5].ravel(), truth[::5, ::5].ravel())
+        weights = np.ones_like(truth)
+        pairs = [(truth / 2, weights), (3 * truth + .4, weights)]
+        d, valid, _, stats, agree = gp.align_windows(view, pairs, args, anchors)
+        np.testing.assert_allclose(d, truth, atol=2e-6)
+        self.assertTrue(valid.all())
+        np.testing.assert_allclose(agree, 1., atol=2e-6)
+        self.assertAlmostEqual(stats['window_fits'][0]['scale'], 2., places=6)
+        self.assertAlmostEqual(stats['window_fits'][1]['scale'], 1/3, places=6)
+        self.assertLess(stats['heldout_med_rel_err'], 1e-6)
+        split = gp._holdout(args, view, len(anchors[-1]))
+        z = anchors[-1].copy()
+        z[split] *= 2
+        changed = gp.align_windows(view, pairs, args, (*anchors[:2], z))[3]
+        self.assertEqual(stats['train_med_rel_err'], changed['train_med_rel_err'])
+        self.assertGreater(changed['heldout_med_rel_err'], .49)
+
+    def test_disagreeing_surfaces_do_not_blend_and_missing_depth_has_no_vote(self):
+        a = np.array([1., 2., 3., 0.], np.float32)
+        b = np.array([.7, 2.01, 0., 0.], np.float32)
+        w = np.array([1., 1., 1., 0.], np.float32)
+        y = np.array([2., 1., 0., 0.], np.float32)
+        z, agreement = gp._fuse_aligned([(a, w), (b, y)])
+        self.assertEqual(z[0], b[0])
+        self.assertLess(agreement[0], .7)
+        self.assertTrue(a[1] < z[1] < b[1])
+        self.assertEqual(z[2], a[2])
+        self.assertEqual(z[3], 0)
+        self.assertTrue(np.isfinite(z).all())
+
+    def test_unanchored_overlaps_never_contribute_raw_depth(self):
+        view = make_view()
+        args = options("da3_analytic", "--align-windows")
+        d = np.ones((30, 40), np.float32)
+        z, valid, q, stats, _ = gp.align_windows(view, [(d, d), (2*d, d)], args, None)
+        self.assertFalse(z.any() or valid.any())
+        self.assertEqual(q, 0)
+        self.assertEqual(stats["window_fits"], [])
+        self.assertFalse(options().align_windows)
+
+    def test_direct_camera_normals_are_unit_length_and_face_the_camera(self):
+        view = make_view()
+        args = options("da3_moge_fast", "--moge-version", "2")
+        normals = np.zeros((30, 40, 3), np.float32)
+        normals[:] = (.6, 0, .8)
+        normals[0, 0] = np.nan
+        with tempfile.TemporaryDirectory() as tmp:
+            args.out = Path(tmp)
+            gp._post_moge(view, (np.ones((30, 40), np.float32), normals), args, {}, None, None)
+            n = gp.read_dmb(args.out / "00000007_normal.dmb")
+            np.testing.assert_allclose(np.linalg.norm(n, axis=2), 1., atol=1e-6)
+            np.testing.assert_allclose(n[55, 30], [-.6, 0, -.8], atol=1e-6)
+            self.assertTrue(np.isfinite(n).all())
+
+
 class GeometryTest(unittest.TestCase):
     def test_perspective_plane_orientation(self):
         K = make_view().K

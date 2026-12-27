@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate aligned DA3-BASE / MoGe (ViT-L) priors in ACMMP .dmb format.
+"""Generate aligned DA3 / MoGe priors in ACMMP .dmb format.
 
 Modes:
   - da3:      multi-view pose-conditioned DA3-BASE depth/conf + derived normals/edges
@@ -22,6 +22,8 @@ separately from total_sec.
 
 Alignment never touches GT depth maps: it uses scene sparse.csv (or COLMAP sparse/0),
 falling back to robust high-confidence (cost < 0.08) master MVS anchors if absent.
+--align-windows aligns each DA3 prediction separately before merging overlaps.
+--moge-version 2 requires a checkpoint with a normal head, e.g. moge-2-vitl-normal.
 """
 from __future__ import annotations
 
@@ -606,6 +608,34 @@ def export_resized_scene(scene, dest, views, pool):
     list(pool.map(export, views))
 
 
+def _anchor_pixels(view, obs):
+    u, v, z = obs[:3]
+    src_size = obs[3] if len(obs) == 4 else view.original
+    w, h = view.size
+    x = (u + 0.5) * w / src_size[0] - 0.5
+    y = (v + 0.5) * h / src_size[1] - 0.5
+    finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
+    i = np.where(finite, x, 0).round().clip(0, w - 1).astype(np.int32)
+    j = np.where(finite, y, 0).round().clip(0, h - 1).astype(np.int32)
+    return i, j, z, finite & (z > 1e-4)
+
+
+def _fit_depth(args, view, p, z, i, j, mask):
+    if args.align == "local_affine":
+        return fit_local_affine(p[mask], z[mask], i[mask], j[mask], view.size,
+                                args.local_grid, args.local_smoothness, args.local_prior)
+    solver = robust_affine_align if args.align == "affine" else robust_scale_align
+    a, b, _ = solver(p[mask], z[mask])
+    return Alignment(a, b)
+
+
+def _holdout(args, view, count):
+    rng = np.random.default_rng(args.holdout_seed + view.vid)
+    split = np.zeros(count, dtype=bool)
+    split[rng.permutation(count)[:round(args.holdout_fraction * count)]] = True
+    return split
+
+
 def align_depth(raw, view, obs, args):
     """Evaluate validation fits independently, then refit the production field."""
     metrics = {"med_rel_err": None, "train_med_rel_err": None, "heldout_med_rel_err": None,
@@ -614,29 +644,13 @@ def align_depth(raw, view, obs, args):
     if obs is None:
         obs = load_anchor_fallback(args.master_run, view.vid, *view.original)
     if obs is not None:
-        if len(obs) == 4:
-            u, v, z, src_size = obs
-        else:
-            u, v, z = obs
-            src_size = view.original
-        w, h = view.size
-        # Match the original nearest-pixel sparse metric, after scaling centers.
-        x = (u + 0.5) * w / src_size[0] - 0.5
-        y = (v + 0.5) * h / src_size[1] - 0.5
-        finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
-        i = np.where(finite, x, 0).round().clip(0, w - 1).astype(np.int32)
-        j = np.where(finite, y, 0).round().clip(0, h - 1).astype(np.int32)
+        i, j, z, finite = _anchor_pixels(view, obs)
         p = raw[j, i]
-        valid = finite & (z > 1e-4) & (p > 1e-4) & np.isfinite(p)
+        valid = finite & (p > 1e-4) & np.isfinite(p)
         metrics["n_sparse"] = int(valid.sum())
 
         def fit(mask):
-            if args.align == "local_affine":
-                return fit_local_affine(p[mask], z[mask], i[mask], j[mask], view.size,
-                                        args.local_grid, args.local_smoothness, args.local_prior)
-            solver = robust_affine_align if args.align == "affine" else robust_scale_align
-            a, b, _ = solver(p[mask], z[mask])
-            return Alignment(a, b)
+            return _fit_depth(args, view, p, z, i, j, mask)
 
         def error(model, mask):
             estimate = model.predict(p[mask], i[mask], j[mask], view.size)
@@ -644,9 +658,7 @@ def align_depth(raw, view, obs, args):
 
         if args.holdout_fraction:
             # Split before validity filtering for the same test IDs in every mode.
-            rng = np.random.default_rng(args.holdout_seed + view.vid)
-            split = np.zeros(len(z), dtype=bool)
-            split[rng.permutation(len(z))[:round(args.holdout_fraction * len(z))]] = True
+            split = _holdout(args, view, len(z))
             train, test = valid & ~split, valid & split
             if train.sum() >= 10 and test.any():
                 check = fit(train)
@@ -698,7 +710,10 @@ def moge_class(args):
         utils3d_dir = args.moge_repo.parent / "utils3d-moge"
         if utils3d_dir.is_dir():
             sys.path.insert(0, str(utils3d_dir))
-    from moge.model.v1 import MoGeModel
+    if args.moge_version == 2:
+        from moge.model.v2 import MoGeModel
+    else:
+        from moge.model.v1 import MoGeModel
 
     return MoGeModel
 
@@ -751,7 +766,7 @@ def _moge_rgb(view, size):
 
 
 def run_moge(model, views, args, device, pool):
-    """Prefetch one batch. MoGe ViT-L v1 returns depth and mask, not normals."""
+    """Prefetch one batch. Keep v2 camera normals independent of depth alignment."""
     import torch
 
     fast = args.mode == "da3_moge_fast"
@@ -777,8 +792,13 @@ def run_moge(model, views, args, device, pool):
             if out.get("mask") is not None:
                 valid &= out["mask"]
             depths = depth.masked_fill(~valid, 0).float().cpu().numpy()
-        for (view, _), d in zip(batch, depths):
-            yield view, d
+            normals = None
+            if args.moge_version == 2:
+                if out.get("normal") is None:
+                    raise ValueError("MoGe v2 requires a -normal checkpoint")
+                normals = out["normal"].masked_fill(~valid[..., None], 0).float().cpu().numpy()
+        for k, (view, _) in enumerate(batch):
+            yield view, depths[k] if normals is None else (depths[k], normals[k])
         count += len(batch)
         if count % 24 == 0 or count == len(views):
             print(f"  [MoGe] {count}/{len(views)}", flush=True)
@@ -820,6 +840,95 @@ def _merge(maps, size):
     return np.median(np.stack(resized), axis=0)
 
 
+def _fuse_aligned(windows):
+    """Robust consensus around the best calibrated measurement on each ray.
+
+    A DA3 window has its own baseline normalization. Only depths already in
+    scene units enter here. Use a measured layer as pivot to avoid interpolating
+    a third surface at a foreground/background disagreement.
+    """
+    best = np.zeros_like(windows[0][0])
+    pivot = np.zeros_like(best)
+    for depth, weight in windows:
+        take = weight > best
+        np.copyto(pivot, depth, where=take)
+        np.maximum(best, weight, out=best)
+    total = np.zeros_like(best)
+    mass = np.zeros_like(best)
+    support = np.zeros_like(best)
+    scale = np.maximum(0.025 * pivot, 1e-6)
+    for depth, weight in windows:
+        residual = np.minimum(np.abs(depth - pivot) / scale, 1.)
+        robust = weight * np.square(1. - np.square(residual))
+        total += robust * depth
+        mass += robust
+        support += weight
+    np.divide(total, mass, out=total, where=mass > 0)
+    # A discrepant window loses influence and lowers the output confidence.
+    np.divide(mass, support, out=mass, where=support > 0)
+    return total, mass
+
+
+def align_windows(view, pairs, args, obs):
+    """Fit all overlapping predictions independently with a common holdout."""
+    if obs is None:
+        obs = load_anchor_fallback(args.master_run, view.vid, *view.original)
+    if obs is None:
+        obs = (np.empty(0),) * 3
+    i, j, z, finite = _anchor_pixels(view, obs)
+    split = _holdout(args, view, len(z))
+    windows, validation, fits = [], [], []
+    for depth, confidence in pairs:
+        raw = _merge((depth,), view.size)
+        samples = raw[j, i]
+        valid = finite & (samples > 1e-4) & np.isfinite(samples)
+        if valid.sum() < 10:
+            continue
+        conf = _merge((confidence,), view.size)
+        conf = np.where(np.isfinite(conf) & (conf > 0), conf, 0).astype(np.float32)
+
+        def fit(mask, dense):
+            model = _fit_depth(args, view, samples, z, i, j, mask)
+            estimate = model.predict(samples, i, j, view.size)
+            err = float(np.median(np.abs(estimate[mask] - z[mask]) / z[mask]))
+            aligned = model.apply(raw) if dense else estimate
+            keep = ((aligned >= view.dmin) & (aligned <= view.dmax) &
+                    ((raw > 0) if dense else valid))
+            weight = np.where(keep, conf if dense else conf[j, i], 0) / (1 + (err / .02)**2)
+            return (np.where(keep, aligned, 0), weight), (model.scale, model.shift, err)
+
+        if split.any() and (valid & ~split).sum() >= 10:
+            validation.append(fit(valid & ~split, False)[0])
+        dense, alignment = fit(valid, True)
+        windows.append(dense)
+        fits.append(dict(zip(("scale", "shift", "med_rel_err"), alignment)))
+    if windows:
+        d, agreement = _fuse_aligned(windows)
+    else:
+        # No metric evidence. Never blend uncalibrated chunks or report full
+        # confidence for a depth map with an arbitrary scale.
+        d = np.zeros(view.size[::-1], dtype=np.float32)
+        agreement = d
+    valid = d > 0
+
+    def error(pred, mask):
+        mask = mask & finite & (pred > 0)
+        err = np.abs(pred[mask] - z[mask]) / z[mask]
+        return (int(mask.sum()), round(float(np.median(err)), 7) if err.size else None)
+
+    n, med = error(d[j, i], finite)
+    check = _fuse_aligned(validation)[0] if validation else np.zeros_like(z)
+    nt, train = error(check, ~split)
+    nh, held = error(check, split)
+    quality = 0. if med is None else float(np.clip(1 - (med - .05) / .25, .15, 1))
+    stats = dict(view_id=view.vid, size=view.size, n_sparse=n, n_train=nt, n_heldout=nh,
+                 med_rel_err=med, train_med_rel_err=train, heldout_med_rel_err=held,
+                 align_q=round(quality, 4), valid_ratio=round(float(valid.mean()), 4),
+                 window_count=len(pairs), window_fits=fits,
+                 mean_agreement=round(float(agreement.mean()), 4))
+    return d, valid, quality, stats, agreement
+
+
 @dataclass
 class Deferred:
     """Only network-size confidence, a packed mask and optional edges survive DA3."""
@@ -854,15 +963,26 @@ def _model_normals(depth, view):
 
 def _post_da3(view, pairs, args, sparse, combined):
     depths, confs = zip(*pairs)
-    raw = _merge(depths, view.size)
-    d, valid, quality, stats = align_depth(raw, view, sparse.get(view.vid), args)
+    if args.align_windows:
+        d, valid, quality, stats, agreement = align_windows(view, pairs, args, sparse.get(view.vid))
+        native = depths[0].shape[::-1]
+        # Keep the streaming memory bound: don't retain a full confidence map per view.
+        conf = _merge(confs, native)
+        confs = (np.nan_to_num(conf, nan=0., posinf=0., neginf=0.) *
+                 cv2.resize(agreement, native, interpolation=cv2.INTER_AREA),)
+    else:
+        raw = _merge(depths, view.size)
+        d, valid, quality, stats = align_depth(raw, view, sparse.get(view.vid), args)
     edge = compute_depth_edges(d)
     # Interpolation can spread a real jump over multiple output pixels,
     # dropping every individual gradient below the relative threshold.
     model_depth = None
     if args.mode in ("da3_analytic", "da3_moge_fast"):
         native = depths[0].shape[::-1]
-        model_depth = raw if native == view.size else _merge(depths, native)
+        if args.align_windows:
+            model_depth = cv2.resize(d, native, interpolation=cv2.INTER_NEAREST)
+        else:
+            model_depth = raw if native == view.size else _merge(depths, native)
     stats["edge_ratio"] = round(float(np.count_nonzero(edge) / edge.size), 4)
     write_dmb(args.out / f"{view.vid:08d}_depth.dmb", d)
     if not combined or args.also_save_da3_dir:
@@ -896,8 +1016,28 @@ def _finish_conf(view, saved, limits, args):
     return saved.stats
 
 
+def _direct_normals(normal, view):
+    """Convert valid camera-space predictions to unit normals facing the camera."""
+    n = np.asarray(normal, dtype=np.float32)
+    if n.ndim != 3 or n.shape[-1] != 3:
+        raise ValueError("expected an HxWx3 MoGe normal map")
+    n = np.where(np.isfinite(n).all(axis=-1, keepdims=True), n, 0.)
+    if n.shape[1::-1] != view.size:
+        n = cv2.resize(n, view.size, interpolation=cv2.INTER_LINEAR)
+    n = _unit_normals(*cv2.split(n))
+    K = view.output_K
+    x = (np.arange(view.size[0], dtype=np.float32) - K[0, 2]) / K[0, 0]
+    y = (np.arange(view.size[1], dtype=np.float32) - K[1, 2]) / K[1, 1]
+    n[n[..., 0] * x + n[..., 1] * y[:, None] + n[..., 2] > 0] *= -1
+    return n
+
+
 def _post_moge(view, d, args, sparse, saved, limits):
-    normal = _model_normals(d, view)
+    if args.moge_version == 2:
+        d, raw_normal = d
+        normal = _direct_normals(raw_normal, view)
+    else:
+        normal = _model_normals(d, view)
     d_full = d if d.shape[::-1] == view.size else cv2.resize(d, view.size, interpolation=cv2.INTER_LINEAR)
     edge = compute_depth_edges(d_full)
     if saved is not None:
@@ -1004,6 +1144,9 @@ def parse_args(argv=None):
     ap.add_argument("--moge-repo", type=Path)
     ap.add_argument("--da3-model", default="depth-anything/DA3-BASE")
     ap.add_argument("--moge-model", default="Ruicheng/moge-vitl")
+    ap.add_argument("--moge-version", choices=(1, 2), type=int, default=1)
+    ap.add_argument("--align-windows", action="store_true",
+                    help="Fit each DA3 window to scene anchors before robust overlap fusion")
     ap.add_argument("--also-save-da3-dir", type=Path)
     ap.add_argument("--colmap-dir", type=Path)
     ap.add_argument("--master-run", type=Path)
@@ -1025,6 +1168,8 @@ def parse_args(argv=None):
     ap.add_argument("--moge-max-edge", type=int, default=504, help="da3_moge_fast input cap (504)")
     ap.add_argument("--moge-tokens", type=int, default=512, help="da3_moge_fast ViT token budget (512)")
     args = ap.parse_args(argv)
+    if args.align_windows and args.mode == "moge":
+        ap.error("--align-windows requires a DA3 mode")
     if args.align is None:
         args.align = "local_affine" if args.mode in fast_modes else "affine"
     if not 1 <= args.stride <= args.chunk_size or args.process_res < 1:
@@ -1057,6 +1202,7 @@ def make_report(args, stats, times):
         "da3_model": args.da3_model if args.mode != "moge" else None,
         "moge_model": args.moge_model if args.mode not in ("da3", "da3_analytic") else None,
         "align": args.align, "views": len(stats),
+        "align_windows": args.align_windows, "moge_version": args.moge_version,
         "max_edge": args.max_edge, "workers": args.workers,
         "process_res": args.process_res, "chunk_size": args.chunk_size, "stride": args.stride,
         "holdout_fraction": args.holdout_fraction, "holdout_seed": args.holdout_seed,
@@ -1092,6 +1238,8 @@ def main() -> None:
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("pair.txt must contain unique, nonempty view IDs")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     args.out.mkdir(parents=True, exist_ok=True)
     if args.also_save_da3_dir and args.mode != "moge":
         args.also_save_da3_dir.mkdir(parents=True, exist_ok=True)
@@ -1103,6 +1251,9 @@ def main() -> None:
         views = list(_bounded_map(pool, 2 * args.workers, read_view, inputs))
         setup_sec = time.perf_counter() - start
         stats, times = generate(views, sparse_future, args, pool, device)
+        if device.type == "cuda":
+            times["peak_allocated_mib"] = torch.cuda.max_memory_allocated(device) / 2**20
+            times["peak_reserved_mib"] = torch.cuda.max_memory_reserved(device) / 2**20
         times["total_sec"] = time.perf_counter() - start
         times["setup_sec"] = setup_sec
         # Producer timing includes weight loading and pre-processing. Count
