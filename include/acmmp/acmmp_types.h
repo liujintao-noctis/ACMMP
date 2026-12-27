@@ -177,6 +177,21 @@ struct Options {
   bool spherical_refinement = false;
 };
 
+// Kept separate so an existing SDK caller can keep using the original
+// Options, Result and Statistics layouts and the one-argument Initialize.
+struct PerformanceOptions {
+  // Only the finest pyramid level. Zero inherits patchmatch_iterations.
+  // Geometry can be disabled explicitly, so -1 is its inheritance sentinel.
+  int final_patchmatch_iterations = 0;
+  int final_geometric_iterations = -1;
+  // Still deliver camera metadata to OnDepth but omit all three sample arrays.
+  bool depth_metadata_only = false;
+  // Specialize the protected, shared-memory 9-tap APD update when available.
+  bool fast_apd_update = false;
+  // Reuse immutable priors, patch statistics and anchors within each level.
+  bool cache_apd_references = false;
+};
+
 struct ViewStatistics {
   uint32_t view_id = 0;
   int source_count = 0, initial_top_k = 0;

@@ -58,11 +58,18 @@ inline void SetPriorProtection(Options& o, bool enabled) {
 }
 
 // Keep the reconstruction-only extension separate from the shared replay reader.
-inline void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions& output) {
+inline void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions& output,
+                                 PerformanceOptions* performance = nullptr) {
   LoadReconstructionConfig(path, o, output);
   cv::FileStorage file(path.string(), cv::FileStorage::READ);
   if (!file.isOpened()) throw std::runtime_error("cannot open config " + path.string());
   const auto mvs = file["reconstruction"];
+  if (performance) {
+    ReadConfigValue(mvs, "final_patchmatch_iterations", performance->final_patchmatch_iterations);
+    ReadConfigValue(mvs, "final_geometric_iterations", performance->final_geometric_iterations);
+    ReadConfigValue(mvs, "fast_apd_update", performance->fast_apd_update);
+    ReadConfigValue(mvs, "cache_apd_references", performance->cache_apd_references);
+  }
   ReadConfigValue(mvs, "apd_taps", o.apd_taps);
   ReadConfigValue(mvs, "apd_trigger_cost", o.apd_trigger_cost);
   ReadConfigValue(mvs, "apd_min_conf", o.apd_min_conf);

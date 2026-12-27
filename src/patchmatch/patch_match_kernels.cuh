@@ -106,7 +106,8 @@ __device__ int2 CheckerboardPixel(int color) {
   return make_int2(x, 2 * (blockIdx.y * blockDim.y + threadIdx.y) + ((x + color) & 1));
 }
 
-template <int Capacity, bool CachedGray, bool UseExtPrior, int ApdTaps, bool Extended>
+template <int Capacity, bool CachedGray, bool UseExtPrior, int ApdTaps, bool Extended,
+          bool ProtectedOnly = false>
 __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, PatchMatchParams p,
                                                        int iter, int color, bool protect) {
   ReferenceTile tile;
@@ -127,7 +128,7 @@ __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, P
       tile = LoadReferenceTile(src->images[0], color, reference_gray);
     }
   }
-  PropagateAndRefine<Capacity, CachedGray, UseExtPrior, ApdTaps, Extended>(
+  PropagateAndRefine<Capacity, CachedGray, UseExtPrior, ApdTaps, Extended, ProtectedOnly>(
       src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost, b.planes, b.cost,
       b.previous, b.random, b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile,
       protect);

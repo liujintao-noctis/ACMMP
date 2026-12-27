@@ -26,9 +26,10 @@ decltype(auto) DispatchApd(int taps, F launch) {
 
 template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
 bool CanLaunchUpdate(const Device& device, int width, int height, CudaTile tile, bool extended,
-                     size_t shared_bytes = 0) {
-  const auto kernel = extended ? UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, true>
-                               : UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, false>;
+                     size_t shared_bytes = 0, bool fast_apd = false) {
+  auto kernel = extended ? UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, true>
+                         : UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, false>;
+  if (fast_apd) kernel = UpdatePlanes<8, true, true, 9, false, true>;
   cudaFuncAttributes attributes{};
   CUDA_TRY(cudaFuncGetAttributes(&attributes, kernel));
   if (tile.Threads() > attributes.maxThreadsPerBlock ||
@@ -85,7 +86,13 @@ UpdateLaunch PlanPatchMatchLaunch(const Device& device, const Options& options, 
                                             device, width, height, tile, extended, bytes);
                                       })
                         : CanLaunchUpdate<8, true>(device, width, height, tile, extended, bytes);
-    if (ok) result.reference_shared_bytes = bytes;
+    if (ok) {
+      result.reference_shared_bytes = bytes;
+      result.fast_apd_update = preferred.fast_apd_update && !extended &&
+                               options.use_external_prior && taps == 9 &&
+                               ProtectConverged(options) &&
+                               CanLaunchUpdate<8>(device, width, height, tile, false, bytes, true);
+    }
   }
   return result;
 }
@@ -173,7 +180,14 @@ static void LaunchPass(Inputs* d, Buffers b, PatchMatchParams params, const Job&
           UpdatePlanes<32, false, prior, pattern, Extended>
               <<<update_grid, update_block, 0, s>>>(d, b, params, it, color, protect);
       };
-      if (params.use_ext_prior)
+      // Recheck the per-view state: a level may include unprioritized views,
+      // Delaunay passes and references with more than eight sources.
+      if (update.fast_apd_update && protect && !params.planar_prior && params.apd_taps == 9 &&
+          params.num_images <= 9) {
+        UpdatePlanes<8, true, true, 9, false, true>
+            <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
+                                                                              color, true);
+      } else if (params.use_ext_prior)
         DispatchApd(params.apd_taps, [&](auto taps) { launch(std::true_type{}, taps); });
       else
         launch(std::false_type{}, std::integral_constant<int, 0>{});

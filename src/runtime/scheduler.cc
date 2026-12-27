@@ -56,7 +56,7 @@ int AvailableThreads() {
 }
 std::string WorkloadKey(const Scene& scene, const Options& o,
                         const std::vector<ImagePyramid>& pyramids, const Neighbors& refs,
-                        int levels) {
+                        int levels, const PerformanceOptions& performance) {
   uint64_t signature = 14695981039346656037ull;
   auto append = [&](uint64_t value) { signature = (signature ^ value) * 1099511628211ull; };
   for (int parameter : {o.patch_size, o.radius_increment, o.top_k, o.planar_prior ? 1 : 0,
@@ -66,6 +66,13 @@ std::string WorkloadKey(const Scene& scene, const Options& o,
     append(o.center_cross);
     append(o.adaptive_propagation);
     append(o.spherical_refinement);
+  }
+  if (performance.final_patchmatch_iterations || performance.final_geometric_iterations >= 0 ||
+      performance.fast_apd_update || performance.cache_apd_references) {
+    append(performance.final_patchmatch_iterations);
+    append(performance.final_geometric_iterations + 1);
+    append(performance.fast_apd_update);
+    append(performance.cache_apd_references);
   }
   for (size_t i = 0; i < refs.size(); ++i) {
     for (int level = 0; level < levels; ++level) {
@@ -399,7 +406,7 @@ void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, Thr
 
 void DeliverDepthMaps(const Scene& scene, const std::vector<Frame>& frames,
                       const DepthMapStore& store, Statistics& stats, ResultSink& sink,
-                      const std::atomic<bool>& cancel) {
+                      const std::atomic<bool>& cancel, bool metadata_only) {
   for (size_t i = 0; i < frames.size(); ++i) {
     Cancelled(cancel);
     auto& m = store.data[i];
@@ -407,11 +414,13 @@ void DeliverDepthMaps(const Scene& scene, const std::vector<Frame>& frames,
     DepthMap out;
     out.view_id = scene.views[i].view_id;
     out.camera = frames[i].camera;
-    out.depth.assign(m.depth.ptr<float>(), m.depth.ptr<float>() + n);
-    out.cost.assign(m.cost.ptr<float>(), m.cost.ptr<float>() + n);
-    out.normal.resize(3 * n);
-    for (size_t j = 0; j < n; ++j)
-      std::copy_n(m.packed.ptr<float>() + 4 * j, 3, out.normal.data() + 3 * j);
+    if (!metadata_only) {
+      out.depth.assign(m.depth.ptr<float>(), m.depth.ptr<float>() + n);
+      out.cost.assign(m.cost.ptr<float>(), m.cost.ptr<float>() + n);
+      out.normal.resize(3 * n);
+      for (size_t j = 0; j < n; ++j)
+        std::copy_n(m.packed.ptr<float>() + 4 * j, 3, out.normal.data() + 3 * j);
+    }
     stats.pixels += n;
     stats.views[i].valid_pixels = cv::countNonZero(m.depth);
     stats.valid_pixels += stats.views[i].valid_pixels;
@@ -420,7 +429,7 @@ void DeliverDepthMaps(const Scene& scene, const std::vector<Frame>& frames,
 }
 }  // namespace
 void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statistics& stats,
-                       const std::atomic<bool>& cancel) {
+                       const std::atomic<bool>& cancel, const PerformanceOptions& performance) {
   auto start = Clock::now();
   auto refs = ValidateScene(scene, o);
   stats.views.resize(scene.views.size());
@@ -439,8 +448,8 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
        !std::filesystem::create_directories(o.diagnostics_directory)))
     throw Status{Error::kIo, "diagnostics need a new directory", "initialize"};
   const auto device = Probe(o.device_id);
-  const auto update = ApplyRuntimeProfile(o, device, edge, sources,
-                                          WorkloadKey(scene, o, pyramids, refs, levels), stats);
+  const auto update = ApplyRuntimeProfile(
+      o, device, edge, sources, WorkloadKey(scene, o, pyramids, refs, levels, performance), stats);
   std::unique_ptr<ThreadPool> pool;
   const int cores = AvailableThreads();
   size_t max_input_pixels = 0;
@@ -451,6 +460,14 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
   std::vector<Frame> frames(count);
   for (int level = 0; level < levels; ++level) {
     Cancelled(cancel);
+    // The scheduler and CUDA backend must agree on the terminal pass
+    // (including its unsupported-depth rejection). Options is a per-run copy.
+    if (level + 1 == levels) {
+      if (performance.final_patchmatch_iterations)
+        o.patchmatch_iterations = performance.final_patchmatch_iterations;
+      if (performance.final_geometric_iterations >= 0)
+        o.geometric_iterations = performance.final_geometric_iterations;
+    }
     auto scale_start = Clock::now();
     int width = 0, height = 0;
     size_t total = 0, max_prior = 0, total_prior = 0;
@@ -487,6 +504,8 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
       plan = plan_level(limits);
     }
     plan.update = update;
+    plan.update.fast_apd_update = performance.fast_apd_update;
+    plan.cache_apd_references = performance.cache_apd_references;
     if (!pool || stats.threads != plan.threads) {
       pool.reset();
       pool = std::make_unique<ThreadPool>(plan.threads);
@@ -521,7 +540,7 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
     stats.levels.back().wall_ms = Ms(scale_start);
   }
   start = Clock::now();
-  DeliverDepthMaps(scene, frames, *previous, stats, sink, cancel);
+  DeliverDepthMaps(scene, frames, *previous, stats, sink, cancel, performance.depth_metadata_only);
   stats.output_ms = Ms(start);
   auto before = stats.output_ms;
   start = Clock::now();

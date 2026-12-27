@@ -38,7 +38,8 @@ __device__ __forceinline__ float ExtPriorFactor(float alpha, float ext_z, float4
   return (1.f - alpha) + alpha * (0.25f + 0.75f * g);
 }
 
-template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false>
+template <bool CachedGray, bool UseExtPrior = false, int ApdTaps = 0, bool Extended = false,
+          bool ProtectedOnly = false>
 __device__ void RefinePlane(const cudaTextureObject_t* images,
                             const cudaTextureObject_t* depth_images, const Lens* cameras,
                             float4* plane_hypothesis, float* depth, MatchScore* best,
@@ -48,7 +49,7 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
                             unsigned int& support, const int2 p, const PatchMatchParams params,
                             const ReferenceTile& tile, bool protect_converged, float ext_alpha,
                             float ext_z, float4 ext_plane) {
-  const bool protect = UseExtPrior && protect_converged;
+  const bool protect = ProtectedOnly || (UseExtPrior && protect_converged);
   float perturbation = 0.02f;
   const int center = p.y * cameras[0].width + p.x;
 
@@ -62,7 +63,7 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
 
   float depth_rand;
   float4 plane_hypothesis_rand;
-  const bool use_delaunay = params.planar_prior && plane_masks[center] > 0;
+  const bool use_delaunay = !ProtectedOnly && params.planar_prior && plane_masks[center] > 0;
   const bool use_ext = UseExtPrior && ext_alpha > 0.02f;
   if (use_delaunay) {
     depth_prior = DepthFromPlane(cameras[0], prior_planes[center], p);

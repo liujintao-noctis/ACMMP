@@ -18,6 +18,15 @@ constexpr size_t kWorkspace = kPixels * kBytesPerPixel + 2 * MiB;
 constexpr size_t kTexture = 1024 * 704 * sizeof(float) + 65536;
 constexpr size_t kOneStream = kWorkspace + 18 * kTexture;
 
+TEST(ReferenceCache, PreservesTextureAndWorkspaceBudgets) {
+  EXPECT_EQ(ReferenceCacheCount(100, 50, 10, 20, 6), 2u);
+  EXPECT_EQ(ReferenceCacheCount(99, 50, 10, 20, 6), 1u);
+  EXPECT_EQ(ReferenceCacheCount(1000, 50, 10, 20, 6), 6u);
+  EXPECT_EQ(ReferenceCacheCount(50, 50, 10, 20, 6), 0u);
+  EXPECT_EQ(ReferenceCacheCount(60, 55, 10, 20, 6), 0u);
+  EXPECT_EQ(ReferenceCacheCount(100, 50, 10, 0, 6), 0u);
+}
+
 TEST(CudaLaunchLimits, ChecksOddSizesAndSharedMemorySeparately) {
   const CudaLaunchLimits limits{256, 32, 16, 32, 44, 49152};
   const CudaTile tile{32, 8};

@@ -5,6 +5,7 @@ namespace acmmp::detail {
 struct UpdateLaunch {
   CudaTile block;
   size_t reference_shared_bytes = 0;
+  bool fast_apd_update = false;
 };
 
 UpdateLaunch PlanPatchMatchLaunch(const Device&, const Options&, int width, int height,

@@ -107,6 +107,11 @@ class Engine final : public Backend {
   Statistics& stats_;
   const UpdateLaunch launch_;
   size_t time_ = 0, capacity_, tex_limit_, texture_bytes_, workspace_bytes_;
+  // The engine owns one pyramid level. Slots must finish before releasing
+  // these immutable device allocations, even when a pass is cancelled.
+  size_t cached_views_ = 0, anchor_stride_ = 0;
+  std::unique_ptr<Allocation<float4>> references_;
+  std::unique_ptr<Allocation<short2>> anchors_;
   std::vector<std::unique_ptr<Texture>> textures_;
   std::vector<std::unique_ptr<Workspace>> slots_;
 
@@ -182,6 +187,17 @@ class Engine final : public Backend {
       tex_limit_ = std::min(tex_limit_, (plan.available - reserved) / plan.texture);
       stats.levels.back().workspace_bytes += extra;
       stats.levels.back().texture_limit = tex_limit_;
+      if (plan.cache_apd_references && o.geometric_iterations > 0) {
+        const size_t entry = 3 * capacity_ * sizeof(float4) + extra;
+        cached_views_ = ReferenceCacheCount(plan.available, reserved, tex_limit_ * plan.texture,
+                                            entry, stats.views.size());
+        if (cached_views_) {
+          anchor_stride_ = capacity_ * anchor_slots;
+          references_ = std::make_unique<Allocation<float4>>(3 * cached_views_ * capacity_);
+          anchors_ = std::make_unique<Allocation<short2>>(cached_views_ * anchor_stride_);
+          workspace_bytes_ += cached_views_ * entry;
+        }
+      }
     }
     for (int i = 0; i < plan.streams; i++)
       slots_.push_back(std::make_unique<Workspace>(capacity_, views, o.use_external_prior,
@@ -211,9 +227,18 @@ class Engine final : public Backend {
     const bool use_apd = use_ext && o.external_prior_apd && w.has_apd;
     const bool has_cost = job.HasInitialCost(use_ext);
     job.protect_converged = use_ext && ProtectConverged(o);
-    // A slot is resubmitted only after Complete. Images, priors and lens parameters
-    // are immutable for this ID within one level. Never share device pointers across slots.
+    // Every photo job initializes its own dense view index. Prior jobs wait
+    // for that view's Complete, and geometry waits for the entire photo pass.
+    // Neither current hypotheses nor RNG state are shared across streams.
+    auto* reference = w.reference.ptr;
     job.reuse_reference = w.reference_level == job.level && w.reference_id == job.id;
+    if (use_apd && job.view_index < cached_views_) {
+      reference = references_->ptr + 3 * job.view_index * capacity_;
+      b.ext_prior = reference + capacity_;
+      b.ext_meta = reference + 2 * capacity_;
+      b.apd_anchors = anchors_->ptr + job.view_index * anchor_stride_;
+      job.reuse_reference = job.pass != Pass::Photo;
+    }
     const auto* packed = use_ext && !job.reuse_reference
                              ? &job.prior_cache->Get(job.view_index, *job.external, ref, o)
                              : nullptr;
@@ -266,7 +291,7 @@ class Engine final : public Backend {
                               job.pass == Pass::Prior,
                               job.level > 0 && job.pass != Pass::Geometry,
                               seed,
-                              w.reference.ptr,
+                              reference,
                               d->pairs,
                               use_ext,
                               o.external_prior_edge_mask,

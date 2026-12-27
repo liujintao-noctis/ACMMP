@@ -47,8 +47,10 @@ int main(int argc, char** argv) {
     if (std::filesystem::is_regular_file(std::filesystem::path(input) / "selection/selection.json"))
       options.top_k = 0;
     io::OutputOptions flags;
+    PerformanceOptions performance;
     flags.save_cost = legacy;
-    if (args.count("--config")) io::LoadPatchMatchConfig(get("--config"), options, flags);
+    if (args.count("--config"))
+      io::LoadPatchMatchConfig(get("--config"), options, flags, &performance);
     auto num = [&](const char* key, int& x) {
       if (args.count(key)) x = io::ParseInteger(get(key));
     };
@@ -105,10 +107,11 @@ int main(int argc, char** argv) {
       options.spherical_refinement = io::ParseFlag(get("--spherical-refinement"));
     if (!args.empty()) throw std::invalid_argument(args.begin()->first);
     options.scratch_directory = output;
+    performance.depth_metadata_only = !flags.save_depth && !flags.save_normal && !flags.save_cost;
     options.diagnostics_directory = output + "/intermediate";
     cv::setNumThreads(1);
     Reconstructor engine;
-    Status status = engine.Initialize(options);
+    Status status = engine.Initialize(options, performance);
     if (!status) throw std::invalid_argument(status.message);
     auto data = io::LoadScene(
         input,
@@ -120,7 +123,7 @@ int main(int argc, char** argv) {
       options.fusion.priors.clear();
       options.fusion.priors.reserve(data.scene.views.size());
       for (const auto& v : data.scene.views) options.fusion.priors.push_back(v.prior);
-      status = engine.Initialize(options);
+      status = engine.Initialize(options, performance);
       if (!status) throw std::invalid_argument(status.message);
     }
     io::ReconstructionWriter files(output, flags);
