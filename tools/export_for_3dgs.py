@@ -31,6 +31,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+if __package__:
+    from .acmmp_io import read_dmb, read_pair_ids
+else:
+    from acmmp_io import read_dmb, read_pair_ids
+
 
 @dataclass
 class View:
@@ -50,21 +55,8 @@ def view_ids(scene: Path) -> list[int]:
     """Use LoadScene's active views, or the camera files for a standalone scene."""
     pairs = scene / "pair.txt"
     if pairs.is_file():
-        tokens = iter(pairs.read_text().split())
-        ids = []
-        try:
-            for _ in range(int(next(tokens))):
-                ids.append(int(next(tokens)))
-                count = int(next(tokens))
-                if count < 0:
-                    raise ValueError
-                for _ in range(count):
-                    int(next(tokens))  # source id
-                    float(next(tokens))  # score
-        except (ValueError, StopIteration) as exc:
-            raise ValueError(f"Invalid pair list: {pairs}") from exc
-    else:
-        ids = sorted(int(p.name.split("_")[0]) for p in (scene / "cams").glob("*_cam.txt"))
+        return read_pair_ids(pairs)
+    ids = sorted(int(p.name.split("_")[0]) for p in (scene / "cams").glob("*_cam.txt"))
     if not ids or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) > 0xffffffff:
         raise ValueError(f"Missing, duplicate or invalid view IDs in {scene}")
     return ids
@@ -381,19 +373,6 @@ def write_gaussians(path: Path, cloud: Cloud, flat_ratio: float):
     np.savez(path, xyz=cloud.xyz, rgb=cloud.rgb, normals=cloud.normals,
              q_surfel=surfel_quaternions(cloud.normals),
              s_tangent=radius, s_normal=thickness)
-
-
-def read_dmb(path: Path, channels: int) -> np.ndarray:
-    """ACMMP WriteMap: little-endian uint32[4], then interleaved float32 HWC."""
-    with path.open("rb") as f:
-        header = f.read(16)
-        if len(header) != 16:
-            raise ValueError(f"Truncated DMB header: {path}")
-        version, h, w, c = struct.unpack("<4I", header)
-        if (version != 1 or not w or not h or c != channels
-                or path.stat().st_size != 16 + 4 * h * w * c):
-            raise ValueError(f"Invalid DMB header or payload length: {path}")
-        return np.fromfile(f, dtype="<f4").reshape((h, w) if c == 1 else (h, w, c))
 
 
 def map_index(directory: Path, views: list[View]):

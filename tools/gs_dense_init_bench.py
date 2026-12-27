@@ -51,6 +51,11 @@ from pathlib import Path
 
 import numpy as np
 
+if __package__:
+    from .acmmp_io import colmap_image_records, read_dmb
+else:
+    from acmmp_io import colmap_image_records, read_dmb
+
 ARMS = ("sparse", "noisy", "v3", "v3_geo")
 NEAR = 0.01
 EPS2D = 0.16
@@ -1289,11 +1294,9 @@ def read_colmap(folder, world_scale=1.):
             for line in _text_records(f):
                 cid, model, w, h, *params = line.split()
                 cameras[int(cid)] = ((int(w), int(h)), _intrinsics(model, list(map(float, params))))
-        with (folder/"images.txt").open() as f:
-            for line in _text_records(f):
-                _, *pose, cid, name = line.split(maxsplit=9)
-                add(name, int(cid), list(map(float, pose)))
-                next(f, None)  # second line may legitimately be empty
+        for header, _ in colmap_image_records(folder/"images.txt"):
+            _, *pose, cid, name = header
+            add(name, int(cid), list(map(float, pose)))
     if not frames or len({v.name for v in frames}) != len(frames):
         raise ValueError("empty model or duplicate image names")
     return sorted(frames, key=lambda v: v.name)
@@ -1405,11 +1408,7 @@ def _read_map(path, kind, size):
     if path.suffix == ".npy":
         a = np.load(path, allow_pickle=False)
     elif path.suffix == ".dmb":
-        with path.open("rb") as f:
-            tag, h, w, channels = _unpack(f, "4i")
-            if tag != 1 or min(h, w) <= 0 or channels != (3 if kind == "normals" else 1):
-                raise ValueError(f"invalid {kind} DMB header: {path}")
-            a = np.fromfile(f, dtype="<f4").reshape(h, w, channels)
+        a = read_dmb(path, 3 if kind == "normals" else 1)
     else:
         a = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if a is None:

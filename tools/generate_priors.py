@@ -47,9 +47,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+if __package__:
+    from .acmmp_io import colmap_image_records, read_dmb, read_pair_ids
+else:
+    from acmmp_io import colmap_image_records, read_dmb, read_pair_ids
+
 
 def write_dmb(path: Path, arr: np.ndarray) -> None:
-    arr = np.asarray(arr, dtype=np.float32)
+    arr = np.asarray(arr, dtype="<f4")
     if arr.ndim == 2:
         h, w = arr.shape
         c = 1
@@ -58,40 +63,24 @@ def write_dmb(path: Path, arr: np.ndarray) -> None:
     else:
         raise ValueError(f"Unexpected array shape: {arr.shape}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as f:
+    with open(path, "xb") as f:
         f.write(struct.pack("<4I", 1, h, w, c))
         f.write(memoryview(np.ascontiguousarray(arr)))
 
 
-def read_dmb(path: Path) -> np.ndarray:
-    with open(path, "rb") as f:
-        ver, h, w, c = struct.unpack("<4I", f.read(16))
-        if ver != 1:
-            raise ValueError(f"Bad dmb version {ver} in {path}")
-        data = np.fromfile(f, dtype=np.float32)
-    return data.reshape((h, w)) if c == 1 else data.reshape((h, w, c))
-
-
-def read_pair_ids(pair_txt: Path) -> list[int]:
-    lines = [ln.strip() for ln in pair_txt.read_text().splitlines() if ln.strip()]
-    n = int(lines[0])
-    ids = []
-    idx = 1
-    for _ in range(n):
-        ids.append(int(lines[idx]))
-        idx += 2
-    return ids
-
-
 def read_cam(cam_path: Path) -> tuple[np.ndarray, np.ndarray, float, float]:
     tokens = cam_path.read_text().split()
-    assert tokens[0] == "extrinsic"
+    if len(tokens) < 31 or tokens[0] != "extrinsic" or tokens[17] != "intrinsic":
+        raise ValueError(f"Invalid camera file: {cam_path}")
     T_cw = np.array([float(x) for x in tokens[1:17]], dtype=np.float64).reshape(4, 4)
-    assert tokens[17] == "intrinsic"
     K = np.array([float(x) for x in tokens[18:27]], dtype=np.float64).reshape(3, 3)
     dmin_raw = float(tokens[27])
     dmax_raw = float(tokens[30])
-    return K, T_cw, dmin_raw * 0.6, dmax_raw * 1.2
+    dmin, dmax = dmin_raw * 0.6, dmax_raw * 1.2
+    if (not np.isfinite(T_cw).all() or not np.isfinite(K).all()
+            or min(K[0, 0], K[1, 1]) <= 0 or not 0 < dmin < dmax < np.inf):
+        raise ValueError(f"Invalid pose, intrinsics or depth range: {cam_path}")
+    return K, T_cw, dmin, dmax
 
 
 def load_sparse_csv(scene_dir: Path) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
@@ -118,21 +107,45 @@ def _read_colmap_view_map(scene_dir: Path) -> tuple[dict[int, int], dict[str, in
         with mapping_csv.open() as f:
             for r in csv.DictReader(f):
                 if r.get("output_id", "") != "":
-                    vid = int(r["output_id"])
-                    colmap_to_vid[int(r["colmap_id"])] = vid
-                    if r.get("name"):
-                        name_to_vid[Path(r["name"]).name] = vid
+                    cid = int(r["colmap_id"])
+                    if cid in colmap_to_vid:
+                        raise ValueError(f"Duplicate COLMAP image {cid} in {mapping_csv}")
+                    colmap_to_vid[cid] = int(r["output_id"])
+        if len(set(colmap_to_vid.values())) != len(colmap_to_vid):
+            raise ValueError(f"Duplicate output ID in {mapping_csv}")
+        # An unselected camera can share a basename with a selected one.
+        # When the selector provided explicit IDs, only those IDs may vote.
+        if colmap_to_vid:
+            return colmap_to_vid, {}
     scene_json = scene_dir / "scene.json"
     if scene_json.is_file():
-        try:
-            entries = json.loads(scene_json.read_text())
-            if isinstance(entries, list):
-                for item in entries:
-                    if "id" in item and "name" in item:
-                        name_to_vid.setdefault(Path(item["name"]).name, int(item["id"]))
-        except Exception:
-            pass
+        entries = json.loads(scene_json.read_text())
+        if not isinstance(entries, list):
+            raise ValueError(f"Expected a list of views in {scene_json}")
+        basenames = {}
+        for item in entries:
+            if not isinstance(item, dict) or not item.get("name") or "id" not in item:
+                raise ValueError(f"Missing view name or ID in {scene_json}")
+            name = item["name"]
+            if not isinstance(name, str) or name in name_to_vid:
+                raise ValueError(f"Ambiguous image {name} in {scene_json}, supply selection/mapping.csv")
+            vid = name_to_vid[name] = int(item["id"])
+            base = Path(name).name
+            basenames[base] = vid if base not in basenames else None
+        for base, vid in basenames.items():
+            if vid is not None:
+                name_to_vid.setdefault(base, vid)
     return colmap_to_vid, name_to_vid
+
+
+def _colmap_view(img_id, name, by_id, by_name, selected, seen):
+    vid = by_id.get(img_id) if by_id else by_name.get(name, by_name.get(Path(name).name))
+    if vid not in selected:
+        return None
+    if vid in seen:
+        raise ValueError(f"Multiple COLMAP images match view {vid}, supply selection/mapping.csv")
+    seen.add(vid)
+    return vid
 
 
 def _load_colmap_sparse_txt(
@@ -173,33 +186,27 @@ def _load_colmap_sparse_txt(
     del pts3d
 
     out: dict[int, tuple] = {}
-    with (colmap_dir / "images.txt").open() as f:
-        lines = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
-    for idx_line in range(0, len(lines) - 1, 2):
-        hdr = lines[idx_line].split()
-        if len(hdr) < 10:
-            continue
+    seen = set()
+    for hdr, observations in colmap_image_records(colmap_dir / "images.txt"):
         img_id = int(hdr[0])
         qw, qx, qy, qz = map(float, hdr[1:5])
         tz = float(hdr[7])
         cam_id = int(hdr[8])
-        img_name = Path(" ".join(hdr[9:])).name
-        vid = colmap_to_vid.get(img_id)
+        vid = _colmap_view(img_id, hdr[9], colmap_to_vid, name_to_vid, view_set, seen)
         if vid is None:
-            vid = name_to_vid.get(img_name)
-        if vid is None or vid not in view_set:
             continue
-        obs_tokens = lines[idx_line + 1].split()
+        obs_tokens = observations.split()
+        if len(obs_tokens) % 3:
+            raise ValueError(f"Incomplete COLMAP observations for image {img_id}")
         if len(obs_tokens) < 60:
             continue
-        arr = np.fromiter((float(t) for t in obs_tokens), dtype=np.float64)
-        arr = arr[: (len(arr) // 3) * 3].reshape(-1, 3)
-        p3d = arr[:, 2].astype(np.int64)
+        # Passing point IDs through float64 loses low bits above 2**53.
+        p3d = np.asarray(obs_tokens[2::3], dtype=np.int64)
         keep = p3d >= 0
         if keep.sum() < 20:
             continue
         p3d = p3d[keep]
-        uv = arr[keep, :2]
+        uv = np.asarray([obs_tokens[::3], obs_tokens[1::3]], dtype=np.float64).T[keep]
         pos = np.searchsorted(ids, p3d).clip(max=len(ids) - 1)
         valid = ids[pos] == p3d
         if valid.sum() < 20:
@@ -224,22 +231,36 @@ def load_colmap_sparse(
         return {}
     colmap_to_vid, name_to_vid = _read_colmap_view_map(scene_dir)
     if not colmap_to_vid and not name_to_vid:
-        return {}
+        raise ValueError(f"COLMAP alignment needs selection/mapping.csv or scene.json in {scene_dir}")
     view_set = set(view_ids)
     if not (colmap_dir / "points3D.bin").is_file():
         if (colmap_dir / "points3D.txt").is_file() and (colmap_dir / "images.txt").is_file():
             return _load_colmap_sparse_txt(colmap_dir, view_set, colmap_to_vid, name_to_vid)
-        return {}
-    # Minimal COLMAP binary reader (no external dep)
+        raise FileNotFoundError(f"Missing COLMAP points or images in {colmap_dir}")
+    cam_sizes = {}
+    if (colmap_dir / "cameras.bin").is_file():
+        if __package__:
+            from .colmap_reader import read_cameras_binary
+        else:
+            from colmap_reader import read_cameras_binary
+        cameras = read_cameras_binary(colmap_dir / "cameras.bin")
+        cam_sizes = {cid: (cam.width, cam.height) for cid, cam in cameras.items()}
+
     def read_next(fid, n, fmt):
-        return struct.unpack("<" + fmt, fid.read(n))
+        data = fid.read(n)
+        if len(data) != n:
+            raise ValueError(f"Truncated COLMAP record: {fid.name}")
+        return struct.unpack("<" + fmt, data)
 
     pts3d = {}
     with (colmap_dir / "points3D.bin").open("rb") as fid:
+        file_size = os.fstat(fid.fileno()).st_size
         np_ = read_next(fid, 8, "Q")[0]
         for _ in range(np_):
             pid, x, y, z, _r, _g, _b, err = read_next(fid, 43, "QdddBBBd")
             tlen = read_next(fid, 8, "Q")[0]
+            if fid.tell() + 8 * tlen > file_size:
+                raise ValueError(f"Truncated COLMAP track for point {pid}")
             fid.seek(8 * tlen, 1)
             if err <= 2.0 and tlen >= 3:
                 pts3d[pid] = (x, y, z)
@@ -251,10 +272,12 @@ def load_colmap_sparse(
     xyz = np.array([pts3d[int(i)] for i in ids])
     del pts3d
     out = {}
+    seen = set()
     with (colmap_dir / "images.bin").open("rb") as fid:
+        file_size = os.fstat(fid.fileno()).st_size
         ni = read_next(fid, 8, "Q")[0]
         for _ in range(ni):
-            img_id, qw, qx, qy, qz, tx, ty, tz, _cam_id = read_next(fid, 64, "idddddddi")
+            img_id, qw, qx, qy, qz, _, _, tz, cam_id = read_next(fid, 64, "I7dI")
             name_bytes = bytearray()
             while True:
                 ch = fid.read(1)
@@ -263,14 +286,15 @@ def load_colmap_sparse(
                 if not ch:
                     raise ValueError("Truncated COLMAP image name")
                 name_bytes.extend(ch)
-            img_name = Path(name_bytes.decode("utf-8", errors="ignore")).name
+            img_name = name_bytes.decode("utf-8")
             n2d = read_next(fid, 8, "Q")[0]
-            raw = fid.read(24 * n2d)
-            vid = colmap_to_vid.get(img_id)
+            if fid.tell() + 24 * n2d > file_size:
+                raise ValueError(f"Truncated COLMAP observations for image {img_id}")
+            vid = _colmap_view(img_id, img_name, colmap_to_vid, name_to_vid, view_set, seen)
             if vid is None:
-                vid = name_to_vid.get(img_name)
-            if vid is None or vid not in view_set:
+                fid.seek(24 * n2d, 1)
                 continue
+            raw = fid.read(24 * n2d)
             records = np.frombuffer(raw, dtype=[("u", "<f8"), ("v", "<f8"), ("id", "<u8")],
                                     count=n2d)
             idx = np.searchsorted(ids, records["id"]).clip(max=len(ids) - 1)
@@ -282,6 +306,8 @@ def load_colmap_sparse(
             if front.sum() >= 20:
                 points = records[valid][front]
                 out[vid] = (points["u"] - 0.5, points["v"] - 0.5, z[front])
+                if cam_id in cam_sizes:
+                    out[vid] += (cam_sizes[cam_id],)
     return out
 
 
@@ -300,9 +326,11 @@ def load_anchor_fallback(
     c_path = master_run_dir / f"2333_{vid:08d}" / "costs.dmb"
     if not (d_path.is_file() and c_path.is_file()):
         return None
-    depth = read_dmb(d_path)
-    cost = read_dmb(c_path)
-    valid = (depth > 0) & (cost < 0.08)
+    depth = read_dmb(d_path, 1)
+    cost = read_dmb(c_path, 1)
+    if depth.shape != cost.shape:
+        raise ValueError(f"Mismatched depth and cost maps for view {vid}")
+    valid = np.isfinite(depth) & np.isfinite(cost) & (depth > 0) & (cost < 0.08)
     ys, xs = np.nonzero(valid)
     if len(xs) < 40:
         return None
@@ -583,8 +611,11 @@ def read_view(scene, vid, max_edge):
 
 
 def _write_png(path, pixels):
-    if not cv2.imwrite(str(path), pixels, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
-        raise OSError(f"Failed to write {path}")
+    ok, data = cv2.imencode(".png", pixels, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not ok:
+        raise OSError(f"Failed to encode {path}")
+    with path.open("xb") as f:
+        f.write(data)
 
 
 def export_resized_scene(scene, dest, views, pool):
@@ -615,13 +646,15 @@ def export_resized_scene(scene, dest, views, pool):
 def _anchor_pixels(view, obs):
     u, v, z = obs[:3]
     src_size = obs[3] if len(obs) == 4 else view.original
+    if min(src_size) <= 0:
+        raise ValueError(f"Invalid source dimensions for view {view.vid}")
     w, h = view.size
     x = (u + 0.5) * w / src_size[0] - 0.5
     y = (v + 0.5) * h / src_size[1] - 0.5
-    finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
-    i = np.where(finite, x, 0).round().clip(0, w - 1).astype(np.int32)
-    j = np.where(finite, y, 0).round().clip(0, h - 1).astype(np.int32)
-    return i, j, z, finite & (z > 1e-4)
+    in_frame = (x >= -.5) & (x < w - .5) & (y >= -.5) & (y < h - .5)
+    i = np.where(in_frame, x, 0).round().clip(0, w - 1).astype(np.int32)
+    j = np.where(in_frame, y, 0).round().clip(0, h - 1).astype(np.int32)
+    return i, j, z, in_frame & np.isfinite(z) & (z > 1e-4)
 
 
 def _fit_depth(args, view, p, z, i, j, mask):
@@ -1036,9 +1069,11 @@ def _post_da3(view, pairs, args, sparse, combined):
     else:
         raw = _merge(depths, view.size)
         d, valid, quality, stats = align_depth(raw, view, sparse.get(view.vid), args)
+        # One non-finite prediction must not poison the scene-wide percentiles.
+        confs = tuple(np.nan_to_num(c, nan=0., posinf=0., neginf=0.)
+                      if not np.isfinite(c).all() else c for c in confs)
     edge = compute_depth_edges(d)
-    # Interpolation can spread a real jump over multiple output pixels,
-    # dropping every individual gradient below the relative threshold.
+    # Compute edges on the output grid, but fit normals at the model resolution.
     model_depth = None
     if args.mode in ("da3_analytic", "da3_moge_fast"):
         native = depths[0].shape[::-1]
@@ -1327,6 +1362,20 @@ def make_report(args, stats, times):
     return report
 
 
+def _prepare_outputs(args, ids):
+    directories = [args.out]
+    if args.also_save_da3_dir and args.mode != "moge":
+        directories.append(args.also_save_da3_dir)
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)
+        names = [f"{vid:08d}_{suffix}" for vid in ids
+                 for suffix in ("depth.dmb", "normal.dmb", "conf.dmb", "edge.png")]
+        for name in ["prior_report.json", *names]:
+            path = directory / name
+            if path.exists() or path.is_symlink():
+                raise FileExistsError(f"Prior output already exists: {path}")
+
+
 def main() -> None:
     args = parse_args()
     import torch
@@ -1334,14 +1383,10 @@ def main() -> None:
     start = time.perf_counter()
     cv2.setNumThreads(1)
     ids = read_pair_ids(args.scene / "pair.txt")
-    if not ids or len(set(ids)) != len(ids):
-        raise ValueError("pair.txt must contain unique, nonempty view IDs")
+    _prepare_outputs(args, ids)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    args.out.mkdir(parents=True, exist_ok=True)
-    if args.also_save_da3_dir and args.mode != "moge":
-        args.also_save_da3_dir.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         # Submit first so that even a one-thread pool has no dependencies on
         # work queued behind a post-processing task.
@@ -1365,7 +1410,8 @@ def main() -> None:
             times["resized_scene_sec"] = time.perf_counter() - t
 
     report = make_report(args, stats, times)
-    (args.out / "prior_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+    with (args.out / "prior_report.json").open("x") as f:
+        json.dump(report, f, indent=2, allow_nan=False)
     if args.also_save_da3_dir and args.mode != "moge":
         side = [dict(s, edge_ratio=s.get("da3_edge_ratio", s["edge_ratio"])) for s in stats]
         if args.moge_min_weak_fraction:
@@ -1373,7 +1419,8 @@ def main() -> None:
                 row["normal_source"] = "da3_analytic"
         r2 = make_report(args, side, times)
         r2.update(mode="da3", moge_model=None)
-        (args.also_save_da3_dir / "prior_report.json").write_text(json.dumps(r2, indent=2, allow_nan=False))
+        with (args.also_save_da3_dir / "prior_report.json").open("x") as f:
+            json.dump(r2, f, indent=2, allow_nan=False)
     print(f"[DONE] mode={args.mode} med_sparse_rel={report['median_sparse_rel_err']} "
           f"heldout={report['median_heldout_sparse_rel_err']} total={report['total_sec']}s", flush=True)
 

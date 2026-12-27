@@ -226,6 +226,60 @@ class GeometryTest(unittest.TestCase):
 
 
 class PipelineTest(unittest.TestCase):
+    def test_priors_never_overwrite_old_files_or_follow_output_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = options()
+            args.out = Path(tmp)
+            path = args.out / "00000007_depth.dmb"
+            data = np.ones((3, 4), np.float32)
+            gp._prepare_outputs(args, [7])
+            gp.write_dmb(path, data)
+            with self.assertRaises(FileExistsError):
+                gp._prepare_outputs(args, [7])
+            with self.assertRaises(FileExistsError):
+                gp.write_dmb(path, data + 1)
+            edge = args.out / "00000007_edge.png"
+            edge.symlink_to(path)
+            with self.assertRaises(FileExistsError):
+                gp._write_png(edge, np.zeros((3, 4), np.uint8))
+            np.testing.assert_array_equal(gp.read_dmb(path), data)
+
+    def test_strict_pair_camera_and_master_maps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "pair.txt"
+            path.write_text("2 7 1 4 2 4 1 7 1")
+            self.assertEqual(gp.read_pair_ids(path), [7, 4])
+            for text in ("", "1 7 1", "1 -1 0", "1 4 0 7", "1 7 -1"):
+                path.write_text(text)
+                with self.assertRaises(ValueError):
+                    gp.read_pair_ids(path)
+            with self.assertRaisesRegex(ValueError, "camera"):
+                gp.read_cam(path)
+            folder = root / "2333_00000007"
+            gp.write_dmb(folder / "depths_geom.dmb", np.ones((8, 8)))
+            gp.write_dmb(folder / "costs.dmb", np.zeros((1, 8)))
+            with self.assertRaisesRegex(ValueError, "Mismatched"):
+                gp.load_anchor_fallback(root, 7, 8, 8)
+
+    def test_nonfinite_confidence_and_off_image_anchors(self):
+        view = make_view()
+        x = np.array([-40, 13, 250, np.nan])
+        _, _, _, valid = gp._anchor_pixels(view, (x, np.ones_like(x), np.ones_like(x)))
+        np.testing.assert_array_equal(valid, [False, True, False, False])
+        with tempfile.TemporaryDirectory() as tmp:
+            args = options()
+            args.out = Path(tmp)
+            depth = np.ones((120, 160), np.float32)
+            conf = depth.copy()
+            conf[0, :3] = [np.nan, np.inf, -np.inf]
+            saved = gp._post_da3(view, [(depth, conf)], args, {}, False)
+            self.assertTrue(np.isfinite(saved.samples).all())
+            gp._finish_conf(view, saved, (0., 1.), args)
+            values = gp.read_dmb(args.out / "00000007_conf.dmb")
+            np.testing.assert_array_equal(values[0, :3], 0)
+            np.testing.assert_array_equal(values[1:], 1)
+
     def test_preview_keeps_pair_order_and_scene_confidence(self):
         class Model:
             @classmethod
@@ -395,6 +449,48 @@ class PipelineTest(unittest.TestCase):
             np.testing.assert_array_equal(u, np.arange(20))
             np.testing.assert_array_equal(v, 4)
             np.testing.assert_array_equal(z, 3)
+            (root / "cameras.bin").write_bytes(
+                struct.pack("<QiiQQ4d", 1, 42, 1, 320, 240, 200., 200., 160., 120.))
+            obs = gp.load_colmap_sparse(root, root, [7])[7]
+            self.assertEqual(obs[3], (320, 240))
+            i, j, _, _ = gp._anchor_pixels(make_view(), obs)
+            np.testing.assert_array_equal(i, np.arange(20) // 2)
+            np.testing.assert_array_equal(j, 2)
+            image_file = root / "images.bin"
+            image_file.write_bytes(image_file.read_bytes()[:-1])
+            with self.assertRaisesRegex(ValueError, "Truncated"):
+                gp.load_colmap_sparse(root, root, [7])
+
+    def test_colmap_text_keeps_empty_observation_lines_and_exact_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scene.json").write_text('[{"id":7,"name":"frame 7.png"}]')
+            ids = [2**53 + 2*i + 1 for i in range(20)]
+            (root / "points3D.txt").write_text("".join(
+                f"{pid} 0 0 {i+1} 0 0 0 1 1 1 2 1 3 1\n" for i, pid in enumerate(ids)))
+            records = " ".join(f"{i+.5} 3.5 {pid}" for i, pid in enumerate(ids))
+            (root / "images.txt").write_text(
+                "# images\n1 1 0 0 0 0 0 0 9 empty.png\n\n"
+                f"2 1 0 0 0 0 0 1 9 folder/frame 7.png\n{records}\n")
+            u, v, z = gp.load_colmap_sparse(root, root, [7])[7]
+            np.testing.assert_array_equal(u, np.arange(20))
+            np.testing.assert_array_equal(v, 3)
+            np.testing.assert_array_equal(z, np.arange(20) + 2)
+
+    def test_mapping_errors_surface_and_unselected_basename_cannot_vote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "scene.json"
+            for payload in ('[', '[{"id":7,"name":"a.png"},{"id":8,"name":"a.png"}]'):
+                manifest.write_text(payload)
+                with self.assertRaises(ValueError):
+                    gp._read_colmap_view_map(root)
+            (root / "selection").mkdir()
+            (root / "selection/mapping.csv").write_text(
+                "colmap_id,output_id,name\n1,7,left/a.png\n2,,right/a.png\n")
+            mapping = gp._read_colmap_view_map(root)
+            self.assertIsNone(gp._colmap_view(2, "right/a.png", *mapping, {7}, set()))
+            self.assertEqual(gp._colmap_view(1, "left/a.png", *mapping, {7}, set()), 7)
 
     def test_scaled_master_anchors(self):
         with tempfile.TemporaryDirectory() as tmp:
