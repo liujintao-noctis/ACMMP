@@ -24,6 +24,10 @@ Alignment never touches GT depth maps: it uses scene sparse.csv (or COLMAP spars
 falling back to robust high-confidence (cost < 0.08) master MVS anchors if absent.
 --align-windows aligns each DA3 prediction separately before merging overlaps.
 --moge-version 2 requires a checkpoint with a normal head, e.g. moge-2-vitl-normal.
+--fast-local loads complete local checkpoints without initializing throwaway
+weights (PyTorch >= 2.1). It keeps the same model, views, sampling and alignment.
+--moge-min-weak-fraction enables a preview trade-off in da3_moge_fast. Stronger
+views keep DA3 depth/confidence and derive normals directly from DA3 depth.
 """
 from __future__ import annotations
 
@@ -718,6 +722,54 @@ def moge_class(args):
     return MoGeModel
 
 
+def _assign_checkpoint(cls, config, state):
+    """Construct a model without filling large matrices that will be replaced."""
+    import torch
+
+    # DINO reads scalar drop-path schedules during construction, so a blanket
+    # meta device context fails. Redirect only uninitialized allocations. This
+    # mode is thread-local: MoGe can load while the producer is running DA3.
+    class EmptyWeights(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if func is torch.empty and kwargs.get("device") is None:
+                kwargs = dict(kwargs, device="meta")
+            return func(*args, **kwargs)
+
+    with EmptyWeights():
+        model = cls(**config)
+    # Safetensors stores a shared parameter only once (the DA3 auxiliary
+    # layer norm, for example). Restore only aliases proven by object identity.
+    params = model.state_dict(keep_vars=True)
+    aliases = {id(x): name for name, x in params.items() if name in state}
+    for name, x in params.items():
+        if name not in state and id(x) in aliases:
+            state[name] = state[aliases[id(x)]]
+        if name in state and state[name].dtype != x.dtype:
+            raise ValueError(f"checkpoint dtype mismatch for {name}")
+    model.load_state_dict(state, strict=True, assign=True)
+    if any(x.is_meta for x in model.buffers()):
+        raise ValueError("checkpoint left an uninitialized model buffer")
+    return model
+
+
+def _load_model(cls, location, fast_local, *, da3=False):
+    if not fast_local:
+        return cls.from_pretrained(location)
+    path = Path(location)
+    if da3:
+        from safetensors.torch import load_file
+        config = json.loads((path / "config.json").read_text())
+        state = load_file(str(path / "model.safetensors"), device="cpu")
+        model = _assign_checkpoint(cls, config, state)
+        # The generator consumes depth and confidence, never the RGB preview.
+        model._add_processed_images = lambda prediction, imgs_cpu: prediction
+        return model
+    import torch
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    return _assign_checkpoint(cls, checkpoint["model_config"], checkpoint["model"])
+
+
 def run_da3_chunks(model, views, args):
     """Release a view as soon as its last overlapping prediction arrives."""
     import torch
@@ -754,6 +806,16 @@ def _moge_batches(views, batch_size, max_edge):
         batch.append((view, size))
     if batch:
         yield batch
+
+
+def _weak_fraction(view):
+    """Texture proxy on a quarter-size grayscale decode, independent of GT."""
+    gray = cv2.imread(str(view.path), cv2.IMREAD_REDUCED_GRAYSCALE_4)
+    if gray is None:
+        raise ValueError(f"Cannot decode {view.path}")
+    gray = gray.astype(np.float32)
+    mean = cv2.blur(gray, (3, 3))
+    return float(np.mean(cv2.blur(gray * gray, (3, 3)) - mean * mean < 16.0))
 
 
 def _moge_rgb(view, size):
@@ -1059,29 +1121,36 @@ def _post_moge(view, d, args, sparse, saved, limits):
 def generate(views, sparse_future, args, pool, device):
     import torch
 
-    with_moge = args.mode in ("moge", "da3_moge", "da3_moge_fast")
+    moge_views = views if args.mode in ("moge", "da3_moge", "da3_moge_fast") else []
+    weak = {}
+    if args.moge_min_weak_fraction:
+        weak = {v.vid: ratio for v, ratio in zip(views, pool.map(_weak_fraction, views))}
+        moge_views = [v for v in views if weak[v.vid] >= args.moge_min_weak_fraction]
+        print(f"[MoGe] selected {len(moge_views)}/{len(views)} views", flush=True)
+    moge_ids = {v.vid for v in moge_views}
     limit = 2 * args.workers
     deferred = {}
     limits = None
 
     before_import = time.perf_counter()
     DepthAnything3 = da3_class(args) if args.mode != "moge" else None
-    MoGeModel = moge_class(args) if with_moge else None
+    MoGeModel = moge_class(args) if moge_views else None
     times = {"da3_sec": 0.0, "moge_sec": 0.0, "model_import_sec": time.perf_counter() - before_import}
 
     def load_moge_cpu():
         start = time.perf_counter()
         print(f"[MoGe] loading {args.moge_model} on CPU", flush=True)
-        cpu_model = MoGeModel.from_pretrained(args.moge_model)
+        cpu_model = _load_model(MoGeModel, args.moge_model, args.fast_local)
         return cpu_model, time.perf_counter() - start
 
     # Read and construct the large ViT-L checkpoint on the host during DA3.
     # Only the producer thread touches CUDA, and only one model occupies VRAM.
-    preloaded = pool.submit(load_moge_cpu) if args.mode == "da3_moge_fast" else None
+    preloaded = pool.submit(load_moge_cpu) if moge_views and args.mode == "da3_moge_fast" else None
     if DepthAnything3 is not None:
         start = time.perf_counter()
         print(f"[DA3] loading {args.da3_model} on {device}", flush=True)
-        model = DepthAnything3.from_pretrained(args.da3_model).to(device=device).eval()
+        model = _load_model(DepthAnything3, args.da3_model, args.fast_local, da3=True)
+        model = model.to(device=device).eval()
         # Sparse alignment replaces DA3's optional pose alignment. Bypass autocast
         # on Pascal SM61, whose FP16 ALUs are much slower than FP32.
         model._align_to_input_extrinsics_intrinsics = lambda ex, K, pred, *a, **kw: pred
@@ -1091,7 +1160,7 @@ def generate(views, sparse_future, args, pool, device):
         chunks = _timed(run_da3_chunks(model, views, args), times, "da3_sec")
 
         def post_da3(view, pairs):
-            return _post_da3(view, pairs, args, sparse_future.result(), with_moge)
+            return _post_da3(view, pairs, args, sparse_future.result(), view.vid in moge_ids)
 
         # DA3 delivers a burst, unlike the smaller MoGe batches. Leave room
         # for one complete chunk of network-sized predictions so that the
@@ -1105,21 +1174,30 @@ def generate(views, sparse_future, args, pool, device):
         del samples
         print(f"[DA3] done in {times['da3_sec']:.2f}s", flush=True)
 
-    if with_moge:
+    stats = []
+    if moge_views:
         start = time.perf_counter()
         model, times["moge_cpu_load_sec"] = preloaded.result() if preloaded else load_moge_cpu()
         model = model.to(device=device).eval()
         times["moge_load_sec"] = times["moge_sec"] = time.perf_counter() - start
-        batches = _timed(run_moge(model, views, args, device, pool), times, "moge_sec")
+        batches = _timed(run_moge(model, moge_views, args, device, pool), times, "moge_sec")
 
         def post_moge(view, depth):
             return _post_moge(view, depth, args, sparse_future.result(), deferred.get(view.vid), limits)
 
         stats = list(_bounded_map(pool, limit, post_moge, batches))
         print(f"[MoGe] done in {times['moge_sec']:.2f}s", flush=True)
-    else:
-        inputs = ((v, deferred[v.vid], limits, args) for v in views)
-        stats = list(_bounded_map(pool, limit, _finish_conf, inputs))
+    if len(moge_views) < len(views):
+        inputs = ((v, deferred[v.vid], limits, args) for v in views if v.vid not in moge_ids)
+        stats.extend(_bounded_map(pool, limit, _finish_conf, inputs))
+    if weak:
+        # The confidence percentiles still use ALL views, including skipped
+        # ones. Return results in pair.txt order, independent of batch order.
+        by_id = {row["view_id"]: row for row in stats}
+        stats = [by_id[v.vid] for v in views]
+        for v, row in zip(views, stats):
+            row.update(weak_fraction=weak[v.vid],
+                       normal_source="moge" if v.vid in moge_ids else "da3_analytic")
     return stats, times
 
 
@@ -1145,6 +1223,8 @@ def parse_args(argv=None):
     ap.add_argument("--da3-model", default="depth-anything/DA3-BASE")
     ap.add_argument("--moge-model", default="Ruicheng/moge-vitl")
     ap.add_argument("--moge-version", choices=(1, 2), type=int, default=1)
+    ap.add_argument("--fast-local", action="store_true",
+                    help="Load local DA3 safetensors / MoGe .pt directly (PyTorch >= 2.1)")
     ap.add_argument("--align-windows", action="store_true",
                     help="Fit each DA3 window to scene anchors before robust overlap fusion")
     ap.add_argument("--also-save-da3-dir", type=Path)
@@ -1167,7 +1247,20 @@ def parse_args(argv=None):
     ap.add_argument("--moge-batch-size", type=int, default=4, help="da3_moge_fast batch size (4)")
     ap.add_argument("--moge-max-edge", type=int, default=504, help="da3_moge_fast input cap (504)")
     ap.add_argument("--moge-tokens", type=int, default=512, help="da3_moge_fast ViT token budget (512)")
+    ap.add_argument("--moge-min-weak-fraction", type=float, default=0.,
+                    help="Preview only: use MoGe where the weak-texture fraction reaches this "
+                         "threshold (0..1, 0 runs every view). Only for da3_moge_fast.")
     args = ap.parse_args(argv)
+    if not 0 <= args.moge_min_weak_fraction <= 1:
+        ap.error("--moge-min-weak-fraction must be in [0, 1]")
+    if args.moge_min_weak_fraction and args.mode != "da3_moge_fast":
+        ap.error("--moge-min-weak-fraction requires --mode da3_moge_fast")
+    if args.fast_local:
+        if args.mode != "moge" and not all((Path(args.da3_model) / name).is_file()
+                                           for name in ("config.json", "model.safetensors")):
+            ap.error("--fast-local requires --da3-model with config.json and model.safetensors")
+        if args.mode not in ("da3", "da3_analytic") and not Path(args.moge_model).is_file():
+            ap.error("--fast-local requires a local --moge-model checkpoint")
     if args.align_windows and args.mode == "moge":
         ap.error("--align-windows requires a DA3 mode")
     if args.align is None:
@@ -1225,6 +1318,11 @@ def make_report(args, stats, times):
     if args.mode == "da3_moge_fast":
         report.update(moge_batch_size=args.moge_batch_size, moge_max_edge=args.moge_max_edge,
                       moge_tokens=args.moge_tokens)
+    if args.fast_local:
+        report["fast_local"] = True
+    if args.moge_min_weak_fraction:
+        report.update(moge_min_weak_fraction=args.moge_min_weak_fraction,
+                      moge_views=sum(s["normal_source"] == "moge" for s in stats))
     return report
 
 
@@ -1269,6 +1367,9 @@ def main() -> None:
     (args.out / "prior_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
     if args.also_save_da3_dir and args.mode != "moge":
         side = [dict(s, edge_ratio=s.get("da3_edge_ratio", s["edge_ratio"])) for s in stats]
+        if args.moge_min_weak_fraction:
+            for row in side:
+                row["normal_source"] = "da3_analytic"
         r2 = make_report(args, side, times)
         r2.update(mode="da3", moge_model=None)
         (args.also_save_da3_dir / "prior_report.json").write_text(json.dumps(r2, indent=2, allow_nan=False))
