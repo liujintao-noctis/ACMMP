@@ -146,7 +146,8 @@ def read_ply(path: Path) -> Cloud:
         else:
             raise ValueError(f"Missing PLY end_header: {path}")
         if (lines[:2] != ["ply", "format binary_little_endian 1.0"] or len(lines) < 3
-                or lines[2].split()[:2] != ["element", "vertex"] or lines[3:] != PLY_PROPERTIES):
+                or len(lines[2].split()) != 3 or lines[2].split()[:2] != ["element", "vertex"]
+                or lines[3:] != PLY_PROPERTIES):
             raise ValueError(f"Expected binary little-endian ACMMP PLY with XYZ, normals, RGB: {path}")
         count = int(lines[2].split()[-1])
         if count < 1 or path.stat().st_size != f.tell() + PLY_VERTEX.itemsize * count:
@@ -213,6 +214,17 @@ def neighbors(xyz: np.ndarray, k: int):
     for start in range(0, len(xyz), 65536):
         sl = slice(start, start + 65536)
         indices, d2 = tree.knnSearch(xyz[sl], k + 1)
+        # Equal-distance ties can put self anywhere, even outside the k+1 results.
+        # Preserve distance order when removing self or the last tied result.
+        rows = np.arange(len(indices))
+        other = rows[indices[:, 0] != start + rows]
+        if len(other):
+            same = indices[other] == (start + other[:, None])
+            drop = np.where(same.any(axis=1), same.argmax(axis=1), k)
+            cols = np.arange(k)
+            take = cols + (cols >= drop[:, None])
+            indices[other, 1:] = indices[other[:, None], take]
+            d2[other, 1:] = d2[other[:, None], take]
         yield sl, indices[:, 1:], d2[:, 1:]
 
 

@@ -318,6 +318,8 @@ class BenchmarkTest(unittest.TestCase):
         # A standard PLY can have only one sample per voxel and no normals.
         sparse = gs.adaptive_cloud(xyz, xyz, np.zeros_like(n), .01, 10, 42)
         np.testing.assert_allclose(abs(sparse.normal[:, 2]), 1., atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "extent"):
+            gs.adaptive_cloud(xyz, xyz, n, 1.e-25, 10, 42)
 
     def test_no_supervision_is_not_reported_as_supervised_training(self):
         train, _ = gs.synthetic_views("outdoor", width=20)
@@ -424,6 +426,22 @@ class InputTest(unittest.TestCase):
         xyz, rgb = gs.read_sparse(self.folder)
         np.testing.assert_array_equal(xyz, [[1., 2., 3.]])
         np.testing.assert_allclose(rgb, [[20/255., 1., 0.]])
+        for name, load in (("images.bin", gs.read_colmap), ("points3D.bin", gs.read_sparse)):
+            path = self.folder / name
+            path.write_bytes(path.read_bytes()[:-1])
+            with self.assertRaisesRegex(ValueError, "truncated COLMAP track"):
+                load(self.folder)
+
+    def test_rejects_zero_camera_size_and_truncated_image_record(self):
+        (self.folder/"cameras.txt").write_text("7 PINHOLE 8 0 6 6 4 3\n")
+        path = self.folder/"images.txt"
+        header = "1 1 0 0 0 0 0 0 7 frame.png\n"
+        path.write_text(header + "\n")
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            gs.read_colmap(self.folder)
+        path.write_text(header)
+        with self.assertRaisesRegex(ValueError, "image record"):
+            gs.read_colmap(self.folder)
 
     def test_ply_ascii_and_binary(self):
         for fmt, endian in (("ascii", None), ("binary_little_endian", "<"), ("binary_big_endian", ">")):

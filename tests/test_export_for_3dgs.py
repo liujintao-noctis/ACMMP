@@ -317,6 +317,8 @@ class SceneTest(unittest.TestCase):
         self.assert_rejected("payload length")
         self.ply.write_bytes(original.replace(b"uchar red", b"uchar blue"))
         self.assert_rejected("ACMMP PLY")
+        self.ply.write_bytes(original.replace(b"element vertex ", b"element vertex junk "))
+        self.assert_rejected("ACMMP PLY")
         self.ply.write_bytes(original)
         self.assert_rejected("target-points", "--target-points", 0)
         self.assert_rejected("flat-ratio", "--flat-ratio", "nan")
@@ -437,6 +439,13 @@ class GeometryTest(unittest.TestCase):
         expected = .5 * np.median(np.sort(dist, axis=1)[:, 1:5], axis=1)
         np.testing.assert_allclose(bridge.tangent_radii(xyz), expected, atol=1e-6)
         np.testing.assert_allclose(bridge.tangent_radii(3 * xyz), 3 * expected, atol=1e-6)
+
+    def test_coincident_neighbors_always_exclude_the_query_index(self):
+        xyz = np.zeros((12, 3), np.float32)
+        for _, ids, d2 in bridge.neighbors(xyz, 6):
+            self.assertFalse((ids == np.arange(len(xyz))[:, None]).any())
+            self.assertTrue(all(len(set(row)) == 6 for row in ids))
+            np.testing.assert_array_equal(d2, 0)
 
     def test_repeated_centers_use_distinct_neighbors_without_reordering(self):
         xyz = np.array([[0., 0, 0], [2., 0, 0], [0., 0, 5]], np.float32)

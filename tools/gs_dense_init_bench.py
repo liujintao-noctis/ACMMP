@@ -697,6 +697,12 @@ def adaptive_cloud(xyz, rgb, normals, voxel, limit, seed):
     if len(xyz) == 0:
         raise ValueError("empty seed cloud")
     xyz, rgb, normals = (np.asarray(a, dtype=np.float64) for a in (xyz, rgb, normals))
+    # Detail cells below use double the coordinate. Never let a float-to-int
+    # overflow collapse unrelated points into the same voxel.
+    if not np.isfinite(voxel) or voxel <= 0 or not np.isfinite(xyz).all():
+        raise ValueError("invalid voxel size or point coordinates")
+    if np.max(np.abs(xyz)) >= (2**62) * voxel:
+        raise ValueError("cloud extent too large for voxel size")
     cells = np.floor(xyz / voxel).astype(np.int64)
     first, inv, counts = _groups(cells)
 
@@ -1236,6 +1242,13 @@ def _unpack(f, fmt):
     return layout.unpack(data)
 
 
+def _skip_track(f, count, item_size, end):
+    # Seeking past EOF succeeds even for the last record of a truncated model.
+    if f.tell() + count * item_size > end:
+        raise ValueError(f"truncated COLMAP track: {f.name}")
+    f.seek(count * item_size, 1)
+
+
 def _text_records(f):
     return (line.strip() for line in f if line.strip() and not line.lstrip().startswith("#"))
 
@@ -1260,7 +1273,11 @@ def read_colmap(folder, world_scale=1.):
     def add(name, cid, pose):
         if not name or Path(name).is_absolute() or ".." in Path(name).parts:
             raise ValueError(f"expected a relative image path: {name}")
+        if cid not in cameras:
+            raise ValueError(f"missing camera {cid} for {name}")
         size, K = cameras[cid]
+        if min(size) <= 0:
+            raise ValueError(f"invalid camera dimensions for {name}")
         q = np.array(pose[:4], dtype=np.float64)
         if np.linalg.norm(q) < 1e-8 or not np.isfinite(pose).all():
             raise ValueError(f"invalid pose for {name}")
@@ -1277,6 +1294,7 @@ def read_colmap(folder, world_scale=1.):
                     raise ValueError(f"undistort images before training, camera model {model}")
                 cameras[cid] = ((w, h), _intrinsics(model, _unpack(f, "3d" if model == 0 else "4d")))
         with (folder/"images.bin").open("rb") as f:
+            end = (folder/"images.bin").stat().st_size
             for _ in range(_unpack(f, "Q")[0]):
                 _, *pose, cid = _unpack(f, "I7dI")
                 name = bytearray()
@@ -1288,7 +1306,7 @@ def read_colmap(folder, world_scale=1.):
                         break
                     name.extend(c)
                 add(name.decode("utf-8"), cid, pose)
-                f.seek(24*_unpack(f, "Q")[0], 1)
+                _skip_track(f, _unpack(f, "Q")[0], 24, end)
     else:
         with (folder/"cameras.txt").open() as f:
             for line in _text_records(f):
@@ -1306,10 +1324,11 @@ def read_sparse(folder):
     samples = []
     if (folder/"points3D.bin").is_file():
         with (folder/"points3D.bin").open("rb") as f:
+            end = (folder/"points3D.bin").stat().st_size
             for _ in range(_unpack(f, "Q")[0]):
                 _, *values, _, length = _unpack(f, "Q3d3BdQ")
                 samples.append(values)
-                f.seek(8*length, 1)
+                _skip_track(f, length, 8, end)
     else:
         with (folder/"points3D.txt").open() as f:
             for line in _text_records(f):
@@ -1317,6 +1336,8 @@ def read_sparse(folder):
     if not samples:
         raise ValueError("empty COLMAP sparse cloud")
     data = np.asarray(samples)
+    if data.ndim != 2 or data.shape[1] != 6 or not np.isfinite(data).all():
+        raise ValueError("invalid COLMAP sparse coordinates or colors")
     return data[:, :3], data[:, 3:]/255.
 
 
@@ -1601,7 +1622,7 @@ def main(argv=None):
         p.error("--mode train requires --data and --output")
     if not real and any((args.data, args.colmap, args.ply)):
         p.error("real inputs require --mode train")
-    if args.output and args.output.exists():
+    if args.output and (args.output.exists() or args.output.is_symlink()):
         p.error(f"output directory already exists: {args.output}")
     if args.seed < 0:
         p.error("seed must be nonnegative")
