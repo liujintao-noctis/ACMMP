@@ -16,6 +16,9 @@ struct OutputOptions {
 };
 void LoadReconstructionConfig(const fs::path&, Options&, OutputOptions&);
 Scene ReadViewPairs(const fs::path&);
+cv::Mat ReadPriorEdge(const fs::path&, cv::Size native, cv::Size target);
+// max_edge aligns images and priors for the public View contract. Without
+// priors the pyramid owns resizing, preserving the original sampling order.
 SceneInput LoadScene(const fs::path&, int threads, const fs::path& priors_dir = {},
                       int max_edge = 0);
 class ReconstructionWriter : public ResultSink {

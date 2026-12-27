@@ -1,4 +1,4 @@
-#include <cmath>
+#include <algorithm>
 #include <iostream>
 #include <map>
 #include <thread>
@@ -75,20 +75,15 @@ int main(int argc, char** argv) {
       options.external_prior_edge_mask = io::ParseFlag(get("--ext-edge-mask"));
     if (args.count("--ext-completion"))
       options.external_prior_completion = io::ParseFlag(get("--ext-completion"));
-    if (args.count("--ext-weight"))
-      options.external_prior_weight = std::stof(get("--ext-weight"));
     if (args.count("--ext-apd"))
       options.external_prior_apd = io::ParseFlag(get("--ext-apd"));
     num("--apd-taps", options.apd_taps);
     num("--apd-num-anchors", options.apd_num_anchors);
     num("--apd-max-radius", options.apd_max_radius);
     auto real = [&](const char* key, float& x) {
-      if (!args.count(key)) return;
-      const auto value = get(key);
-      size_t end = 0;
-      x = std::stof(value, &end);
-      if (end != value.size() || !std::isfinite(x)) throw std::invalid_argument(key);
+      if (args.count(key)) x = io::ParseFloat(get(key));
     };
+    real("--ext-weight", options.external_prior_weight);
     real("--apd-trigger-cost", options.apd_trigger_cost);
     real("--apd-min-conf", options.apd_min_conf);
     real("--apd-plane-rel", options.apd_plane_rel);
@@ -113,16 +108,28 @@ int main(int argc, char** argv) {
     Reconstructor engine;
     Status status = engine.Initialize(options, performance);
     if (!status) throw std::invalid_argument(status.message);
+    const bool complete = options.fusion_mode == 1 && options.fusion.prior_completion;
+    if (complete && priors_dir.empty())
+      throw std::invalid_argument("verified prior completion requires --priors DIR");
+    if (options.use_external_prior && priors_dir.empty())
+      std::cerr << "No --priors directory supplied. Matching without external priors.\n";
+    if (!options.use_external_prior && !complete && !priors_dir.empty())
+      std::cerr << "Priors supplied but disabled. Use --use-external-prior 1 for matching.\n";
     auto data = io::LoadScene(
         input,
         options.cpu_threads
             ? std::min(options.cpu_threads, int(std::max(1u, std::thread::hardware_concurrency())))
             : 4,
         priors_dir, options.max_image_size);
-    if (options.fusion.prior_completion && !priors_dir.empty()) {
-      options.fusion.priors.clear();
+    if (complete) {
       options.fusion.priors.reserve(data.scene.views.size());
-      for (const auto& v : data.scene.views) options.fusion.priors.push_back(v.prior);
+      for (const auto& v : data.scene.views) {
+        const auto& p = v.prior;
+        if (!p.depth || !p.normal || !p.confidence || !p.edge)
+          throw std::invalid_argument("incomplete fusion priors for view " +
+                                      std::to_string(v.view_id));
+        options.fusion.priors.push_back(p);
+      }
       status = engine.Initialize(options, performance);
       if (!status) throw std::invalid_argument(status.message);
     }

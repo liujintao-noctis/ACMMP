@@ -4,7 +4,6 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
-#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <sstream>
 #include <type_traits>
@@ -51,14 +50,6 @@ std::string Flag(std::string field) {
   return "--" + field;
 }
 
-float ParseFloat(const std::string& text) {
-  size_t end = 0;
-  float value = std::stof(text, &end);
-  if (end != text.size() || !std::isfinite(value))
-    throw std::invalid_argument("invalid float: " + text);
-  return value;
-}
-
 ReplayOptions ParseArguments(int argc, char** argv) {
   ReplayOptions run;
   std::map<std::string, std::string> args;
@@ -96,19 +87,19 @@ ReplayOptions ParseArguments(int argc, char** argv) {
   if (args.count("--fusion-mode"))
     run.options.fusion_mode = io::ParseInteger(take("--fusion-mode"));
   if (args.count("--max-normal-angle"))
-    run.options.max_normal_angle_deg = std::stof(take("--max-normal-angle"));
+    run.options.max_normal_angle_deg = io::ParseFloat(take("--max-normal-angle"));
   if (args.count("--free-space-violations"))
     run.options.min_free_space_violations = io::ParseInteger(take("--free-space-violations"));
   else if (args.count("--min-free-space-violations"))
     run.options.min_free_space_violations = io::ParseInteger(take("--min-free-space-violations"));
   if (args.count("--free-space-ratio"))
-    run.options.free_space_ratio = std::stof(take("--free-space-ratio"));
+    run.options.free_space_ratio = io::ParseFloat(take("--free-space-ratio"));
   if (args.count("--min-consistent-views"))
     run.options.min_consistent_views = io::ParseInteger(take("--min-consistent-views"));
   if (args.count("--max-relative-depth-error"))
-    run.options.max_relative_depth_error = ParseFloat(take("--max-relative-depth-error"));
+    run.options.max_relative_depth_error = io::ParseFloat(take("--max-relative-depth-error"));
   if (args.count("--max-reprojection-error-px"))
-    run.options.max_reprojection_error_px = ParseFloat(take("--max-reprojection-error-px"));
+    run.options.max_reprojection_error_px = io::ParseFloat(take("--max-reprojection-error-px"));
   io::FusionFields(f, [&](const char* key, auto& field) {
     auto flag = Flag(key);
     if (!args.count(flag)) return;
@@ -118,7 +109,7 @@ ReplayOptions ParseArguments(int argc, char** argv) {
     else if constexpr (std::is_same_v<T, bool>)
       field = io::ParseFlag(take(flag));
     else
-      field = ParseFloat(take(flag));
+      field = io::ParseFloat(take(flag));
   });
   if (!args.empty()) throw std::invalid_argument(args.begin()->first);
   detail::ValidateOptions(run.options);
@@ -170,39 +161,6 @@ cv::Mat ReadCachedMap(const fs::path& path, const Camera& cam, uint32_t channels
       !cv::checkRange(m, true))
     throw std::runtime_error("unreadable or non-finite map: " + path.string());
   return m;
-}
-
-// Edge-only replay does not need the 20 bytes/pixel of prior depth, normal and
-// confidence. Keep every edge intersecting a scaled pixel, as LoadScene does.
-cv::Mat ReadEdgeMask(const fs::path& path, const View& view) {
-  auto mask = cv::imread(path.string(), cv::IMREAD_GRAYSCALE);
-  cv::Size size(int(view.camera.width), int(view.camera.height));
-  if (!mask.empty() && mask.size() == size) return mask;
-  if (mask.empty() || mask.cols != int(view.image.width) || mask.rows != int(view.image.height))
-    throw std::runtime_error("invalid prior edge map: " + path.string());
-  // Match the full prior loader's floor/ceil footprint exactly. Area
-  // interpolation rounds away small overlaps for non-integral scale factors.
-  auto footprints = [](int src, int dst) {
-    std::vector<cv::Range> result(dst);
-    const float scale = float(src) / dst;
-    for (int i = 0; i < dst; ++i) {
-      int start = std::min(int(i * scale), src - 1);
-      result[i] = {start, std::clamp(int(std::ceil((i + 1) * scale)), start + 1, src)};
-    }
-    return result;
-  };
-  auto xs = footprints(mask.cols, size.width);
-  auto ys = footprints(mask.rows, size.height);
-  cv::Mat result(size, CV_8U, cv::Scalar(0));
-  for (int y = 0; y < size.height; ++y) {
-    auto* out = result.ptr<uint8_t>(y);
-    for (int v = ys[y].start; v < ys[y].end; ++v) {
-      const auto* row = mask.ptr<uint8_t>(v);
-      for (int x = 0; x < size.width; ++x)
-        for (int u = xs[x].start; u < xs[x].end; ++u) out[x] |= row[u];
-    }
-  }
-  return result;
 }
 
 // Validate ID, scaled intrinsics and pose, including when dimensions match but poses differ.
@@ -304,9 +262,7 @@ void ReplayFusion(const ReplayOptions& run) {
     auto n = size_t(v.camera.width) * v.camera.height;
     largest = std::max(largest, n);
     if (edge_only)
-      worker_bytes =
-          std::max(worker_bytes, size_t(v.image.width) * v.image.height +
-                                     (v.camera.width + v.camera.height) * sizeof(cv::Range));
+      worker_bytes = std::max(worker_bytes, size_t(v.image.width) * v.image.height);
     max_width = std::max(max_width, size_t(v.camera.width));
     max_sources = std::max(max_sources, v.source_view_ids.size());
     input_bytes += size_t(v.image.stride) * v.image.height;
@@ -343,7 +299,8 @@ void ReplayFusion(const ReplayOptions& run) {
     name << std::setw(8) << std::setfill('0') << v.view_id;
     if (edge_only) {
       auto& mask = input.prior_edges[i];
-      mask = ReadEdgeMask(run.priors / (name.str() + "_edge.png"), v);
+      mask = io::ReadPriorEdge(run.priors / (name.str() + "_edge.png"),
+                               {int(v.image.width), int(v.image.height)}, f.color.size());
       o.fusion.priors[i] = {nullptr,        nullptr,        nullptr, mask.ptr<uint8_t>(),
                             v.camera.width, v.camera.height};
     }
@@ -351,7 +308,7 @@ void ReplayFusion(const ReplayOptions& run) {
     auto& m = maps[i];
     m.depth = ReadCachedMap(dir / "depths_geom.dmb", v.camera, 1);
     auto normals = ReadCachedMap(dir / "normals.dmb", v.camera, 3);
-    if (fs::is_regular_file(dir / "costs.dmb"))
+    if (o.fusion_mode == 1 && fs::is_regular_file(dir / "costs.dmb"))
       m.cost = ReadCachedMap(dir / "costs.dmb", v.camera, 1);
     m.packed.create(m.depth.size(), CV_32FC4);
     for (size_t q = 0; q < m.depth.total(); ++q) {
@@ -384,10 +341,11 @@ void ReplayFusion(const ReplayOptions& run) {
   stats.total_ms = Ms(start);
   writer.Finish(stats);
   WriteFusionSummary(run.output, o, stats, cost_views);
-  std::cout << (UsesFusionV4(o)   ? "Weighted v4"
-                : UsesFusionV3(o) ? "Weighted v3"
-                : UsesFusionV2(o) ? "Weighted v2"
-                                  : "F0")
+  std::cout << (UsesFusionV4(o)      ? "Weighted v4"
+                : UsesFusionV3(o)    ? "Weighted v3"
+                : UsesFusionV2(o)    ? "Weighted v2"
+                : o.fusion_mode == 1 ? "Weighted"
+                                     : "F0")
             << " points=" << stats.points << " fusion_ms=" << stats.fusion_ms
             << " total_ms=" << stats.total_ms << "\n";
 }
@@ -400,7 +358,8 @@ int main(int argc, char** argv) {
                  "[--fusion-mode 0|1] [--max-normal-angle DEG] [--free-space-violations N] "
                  "[--free-space-ratio F] [--min-consistent-views N] "
                  "[--max-relative-depth-error F] [--max-reprojection-error-px F]\n"
-                 "Weighted fusion only: [--priors DIR] enables verified completion. "
+                 "Weighted fusion only: [--priors DIR] enables verified completion unless "
+                 "prior_completion is disabled in the config or on the command line. "
                  "Use --prior-completion 0 for edge masks only.\n"
                  "View counts exclude the reference. Zero disables min-view-cos, "
                  "max-depth-grad-rel, high-cost-thresh, max-free-space-violation-ratio "

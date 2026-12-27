@@ -11,6 +11,9 @@ TEST(Config, CommandLineDoesNotSilentlyTruncateValues) {
   EXPECT_THROW(acmmp::io::ParseInteger("3.9"), std::invalid_argument);
   EXPECT_THROW(acmmp::io::ParseInteger("64px"), std::invalid_argument);
   EXPECT_THROW(acmmp::io::ParseInteger(""), std::invalid_argument);
+  EXPECT_FLOAT_EQ(acmmp::io::ParseFloat("1e-2"), .01f);
+  for (const char* bad : {"", "1.5deg", "0.2%", "inf", "nan", "1e100"})
+    EXPECT_THROW(acmmp::io::ParseFloat(bad), std::invalid_argument);
   EXPECT_THROW(acmmp::io::ParseFlag("2"), std::invalid_argument);
   EXPECT_FALSE(acmmp::io::ParseFlag("0"));
   EXPECT_TRUE(acmmp::io::ParseFlag("1"));

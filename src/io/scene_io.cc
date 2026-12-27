@@ -8,6 +8,7 @@
 #include <opencv2/imgproc.hpp>
 #include <sstream>
 
+#include "core/reconstruction_internal.h"
 #include "io/config_reader.h"
 #include "io/diagnostics.h"
 #include "runtime/thread_pool.h"
@@ -81,6 +82,13 @@ cv::Mat DownsamplePriorEdge(const cv::Mat& src, uint32_t tw, uint32_t th) {
   return dst;
 }
 }  // namespace
+cv::Mat ReadPriorEdge(const fs::path& path, cv::Size native, cv::Size target) {
+  auto edge = cv::imread(path.string(), cv::IMREAD_GRAYSCALE);
+  if (edge.empty() || (edge.size() != native && edge.size() != target))
+    throw std::runtime_error("invalid prior edge map: " + path.string());
+  return edge.size() == target ? edge : DownsamplePriorEdge(edge, target.width, target.height);
+}
+
 Scene ReadViewPairs(const fs::path& path) {
   Scene result;
   std::ifstream pairs(path);
@@ -106,6 +114,8 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
   result.pixels.resize(n);
   const bool load_priors = !priors_dir.empty();
   if (load_priors) {
+    if (!fs::is_directory(priors_dir))
+      throw std::runtime_error("invalid prior directory: " + priors_dir.string());
     result.prior_depths.resize(n);
     result.prior_normals.resize(n);
     result.prior_confs.resize(n);
@@ -138,18 +148,10 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
     c.width = orig_w;
     c.height = orig_h;
     const uint32_t native_edge = std::max(orig_w, orig_h);
-    const bool shrink = max_edge > 0 && uint32_t(max_edge) < native_edge;
-    if (shrink) {
-      const double s = double(max_edge) / native_edge;
-      auto scale_axis = [&](uint32_t& n, int f, int center) {
-        const uint32_t out = uint32_t(std::max(1, int(std::round(n * s))));
-        const double ratio = double(out) / n;
-        c.intrinsic[f] *= ratio;
-        c.intrinsic[center] = (c.intrinsic[center] + .5) * ratio - .5;
-        n = out;
-      };
-      scale_axis(c.width, 0, 2);
-      scale_axis(c.height, 4, 5);
+    // Only align the input to target-sized priors. The legacy pyramid converts
+    // native BGR to float grayscale before resizing each level independently.
+    if (load_priors && max_edge > 0 && uint32_t(max_edge) < native_edge) {
+      c = detail::ScaleCamera(c, max_edge);
       cv::Mat resized;
       cv::resize(m, resized, cv::Size(int(c.width), int(c.height)));
       m = std::move(resized);
@@ -186,19 +188,15 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
         }
         auto edge_path = priors_dir / (name + "_edge.png");
         if (fs::is_regular_file(edge_path)) {
-          cv::Mat edge = cv::imread(edge_path.string(), cv::IMREAD_GRAYSCALE);
-          const bool edge_orig = (!edge.empty() && uint32_t(edge.cols) == orig_w &&
-                                  uint32_t(edge.rows) == orig_h);
-          const bool edge_dst = (!edge.empty() && uint32_t(edge.cols) == c.width &&
-                                 uint32_t(edge.rows) == c.height);
-          if (!edge_orig && !edge_dst)
-            throw std::runtime_error("invalid prior edge map: " + edge_path.string());
-          result.prior_edges[i] = edge_dst ? edge : DownsamplePriorEdge(edge, c.width, c.height);
+          result.prior_edges[i] = ReadPriorEdge(edge_path, {int(orig_w), int(orig_h)}, m.size());
           v.prior.edge = result.prior_edges[i].ptr<uint8_t>();
         }
       }
     }
   });
+  if (load_priors && std::none_of(result.scene.views.begin(), result.scene.views.end(),
+                                  [](const View& view) { return view.prior.depth; }))
+    throw std::runtime_error("no matching depth priors in " + priors_dir.string());
   return result;
 }
 void LoadReconstructionConfig(const fs::path& path, Options& o, OutputOptions& flags) {

@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "io/diagnostics.h"
 #include "io/scene_io.h"
 #include "post/cloud_clean_mls.h"
 #include "post/depth_planar_refine.h"
@@ -311,6 +312,34 @@ struct Scratch {
     fs::remove_all(dir, ec);
   }
 };
+
+TEST(SceneIo, OnlyResizesInputWhenAligningPriors) {
+  Scratch files;
+  const auto& dir = files.dir;
+  fs::create_directory(dir / "cams");
+  fs::create_directory(dir / "images");
+  std::ofstream(dir / "pair.txt") << "1\n17\n0\n";
+  std::ofstream(dir / "cams/00000017_cam.txt")
+      << "extrinsic\n1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1\n"
+         "intrinsic\n200 0 39.5\n0 200 29.5\n0 0 1\n1 0.01 200 3\n";
+  cv::Mat im = cv::Mat::zeros(60, 80, CV_8U);
+  ASSERT_TRUE(cv::imwrite((dir / "images/00000017.png").string(), im));
+  auto legacy = io::LoadScene(dir, 1, {}, 40);
+  EXPECT_EQ(legacy.pixels[0].size(), im.size());
+  EXPECT_DOUBLE_EQ(legacy.scene.views[0].camera.intrinsic[0], 200);
+  EXPECT_THROW(io::LoadScene(dir, 1, dir, 40), std::runtime_error);
+  const auto map = FlatMap(40, 30);
+  detail::WriteMap(dir / "00000017_depth.dmb", map.camera, 1, map.depth.data());
+  im.col(41).setTo(255);
+  ASSERT_TRUE(cv::imwrite((dir / "00000017_edge.png").string(), im));
+  auto aligned = io::LoadScene(dir, 1, dir, 40);
+  const auto& v = aligned.scene.views[0];
+  ASSERT_EQ(aligned.pixels[0].size(), cv::Size(40, 30));
+  EXPECT_DOUBLE_EQ(v.camera.intrinsic[2], 19.5);
+  EXPECT_EQ(v.prior.width, v.image.width);
+  ASSERT_NE(v.prior.edge, nullptr);
+  EXPECT_EQ(v.prior.edge[20], 255);
+}
 
 TEST(CloudClean, BinaryPlyRoundTripAndTruncation) {
   Scratch files;

@@ -1,5 +1,4 @@
 #include <chrono>
-#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -44,11 +43,7 @@ class Arguments {
     if (args_.count(key)) value = io::ParseInteger(Take(key));
   }
   void Read(const std::string& key, float& value) {
-    if (!args_.count(key)) return;
-    auto s = Take(key);
-    size_t used = 0;
-    value = std::stof(s, &used);
-    if (used != s.size() || !std::isfinite(value)) throw std::invalid_argument("invalid " + key);
+    if (args_.count(key)) value = io::ParseFloat(Take(key));
   }
   void Done() const {
     if (!args_.empty()) throw std::invalid_argument("unknown option " + args_.begin()->first);
