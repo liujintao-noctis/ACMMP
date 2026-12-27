@@ -8,23 +8,24 @@ int main(int argc, char** argv) {
   using namespace acmmp;
   try {
     if (argc == 1 || std::string(argv[1]) == "--help") {
-      std::cout
-          << "acmmp_reconstruct --input DIR --output NEW_DIR [--config YAML] [--cpu-threads "
-             "N] [--gpu-streams N] [--gpu-memory-mb N] [--host-memory-mb N] [--profile FILE] "
-             "[--max-size N] "
-             "[--device N] [--save-cost 1] [--priors DIR] [--fusion-mode 0|1] "
-             "[--edge-aware-prior 0|1] [--low-light-clahe 0|1] [--use-external-prior 0|1] "
-             "[--ext-edge-mask 0|1] [--ext-completion 0|1] [--ext-weight F] [--ext-apd 0|1] "
-             "[--apd-taps 9|13|25] [--apd-trigger-cost F] [--apd-min-conf F] "
-             "[--apd-plane-rel F] [--apd-num-anchors N] [--apd-max-radius N] "
-             "[--apd-strong-var F] [--apd-center-weight F] [--ext-low-tex-var F] "
-             "[--ext-cost-thresh F] [--ext-diffuse 0|1] [--ext-protect-converged 0|1] "
-             "[--center-cross 0|1] [--adaptive-propagation 0|1] [--spherical-refinement 0|1]\n"
-             "ACMMP DIR\n"
-             "Use 9 or 13 taps for soft-gated APD. 25 preserves legacy APD (default).\n"
-             "Prior protection defaults on for 9/13-tap APD and off otherwise.\n"
-             "--max-size 0 preserves input resolution (default). Use 2..65535 to cap "
-             "the long edge. At most four pyramid levels.\n";
+      std::cout << "acmmp_reconstruct --input DIR --output NEW_DIR [--config YAML] [--cpu-threads "
+                   "N] [--gpu-streams N] [--gpu-memory-mb N] [--host-memory-mb N] [--profile FILE] "
+                   "[--max-size N] "
+                   "[--device N] [--save-cost 1] [--priors DIR] [--fusion-mode 0|1] "
+                   "[--edge-aware-prior 0|1] [--low-light-clahe 0|1] [--use-external-prior 0|1] "
+                   "[--ext-edge-mask 0|1] [--ext-completion 0|1] [--ext-weight F] [--ext-apd 0|1] "
+                   "[--apd-taps 9|13|25] [--apd-trigger-cost F] [--apd-min-conf F] "
+                   "[--apd-plane-rel F] [--apd-num-anchors N] [--apd-max-radius N] "
+                   "[--apd-strong-var F] [--apd-center-weight F] [--ext-low-tex-var F] "
+                   "[--ext-cost-thresh F] [--ext-diffuse 0|1] [--ext-protect-converged 0|1] "
+                   "[--center-cross 0|1] [--adaptive-propagation 0|1] [--spherical-refinement 0|1] "
+                   "[--joint-prior-penalty F] [--adaptive-joint-score 0|1] "
+                   "[--high-coverage-conflict-depth-ratio F]\n"
+                   "ACMMP DIR\n"
+                   "Use 9 or 13 taps for soft-gated APD. 25 preserves legacy APD (default).\n"
+                   "Prior protection defaults on for 9/13-tap APD and off otherwise.\n"
+                   "--max-size 0 preserves input resolution (default). Use 2..65535 to cap "
+                   "the long edge. At most four pyramid levels.\n";
       return argc == 1 ? 1 : 0;
     }
     std::map<std::string, std::string> args;
@@ -48,9 +49,10 @@ int main(int argc, char** argv) {
       options.top_k = 0;
     io::OutputOptions flags;
     PerformanceOptions performance;
+    AccuracyOptions accuracy;
     flags.save_cost = legacy;
     if (args.count("--config"))
-      io::LoadPatchMatchConfig(get("--config"), options, flags, &performance);
+      io::LoadPatchMatchConfig(get("--config"), options, flags, &performance, &accuracy);
     auto num = [&](const char* key, int& x) {
       if (args.count(key)) x = io::ParseInteger(get(key));
     };
@@ -91,6 +93,10 @@ int main(int argc, char** argv) {
     real("--apd-center-weight", options.apd_center_weight);
     real("--ext-low-tex-var", options.external_prior_low_tex_var);
     real("--ext-cost-thresh", options.external_prior_cost_thresh);
+    real("--joint-prior-penalty", accuracy.joint_prior_penalty);
+    real("--high-coverage-conflict-depth-ratio", accuracy.high_coverage_conflict_depth_ratio);
+    if (args.count("--adaptive-joint-score"))
+      accuracy.adaptive_joint_score = io::ParseFlag(get("--adaptive-joint-score"));
     if (args.count("--ext-diffuse"))
       options.external_prior_diffuse = io::ParseFlag(get("--ext-diffuse"));
     if (args.count("--ext-protect-converged"))
@@ -104,16 +110,20 @@ int main(int argc, char** argv) {
     options.scratch_directory = output;
     performance.depth_metadata_only = !flags.save_depth && !flags.save_normal && !flags.save_cost;
     options.diagnostics_directory = output + "/intermediate";
-    cv::setNumThreads(1);
+    // Keep OpenCV serial without creating a one-worker TBB arena.
+    cv::setNumThreads(0);
     Reconstructor engine;
-    Status status = engine.Initialize(options, performance);
+    Status status = engine.Initialize(options, performance, accuracy);
     if (!status) throw std::invalid_argument(status.message);
     const bool complete = options.fusion_mode == 1 && options.fusion.prior_completion;
+    const bool fusion_priors = complete || accuracy.joint_prior_penalty > 0.f;
+    if (accuracy.joint_prior_penalty > 0.f && priors_dir.empty())
+      throw std::invalid_argument("joint_prior_penalty requires --priors DIR");
     if (complete && priors_dir.empty())
       throw std::invalid_argument("verified prior completion requires --priors DIR");
     if (options.use_external_prior && priors_dir.empty())
       std::cerr << "No --priors directory supplied. Matching without external priors.\n";
-    if (!options.use_external_prior && !complete && !priors_dir.empty())
+    if (!options.use_external_prior && !fusion_priors && !priors_dir.empty())
       std::cerr << "Priors supplied but disabled. Use --use-external-prior 1 for matching.\n";
     auto data = io::LoadScene(
         input,
@@ -121,16 +131,16 @@ int main(int argc, char** argv) {
             ? std::min(options.cpu_threads, int(std::max(1u, std::thread::hardware_concurrency())))
             : 4,
         priors_dir, options.max_image_size);
-    if (complete) {
+    if (fusion_priors) {
       options.fusion.priors.reserve(data.scene.views.size());
       for (const auto& v : data.scene.views) {
         const auto& p = v.prior;
-        if (!p.depth || !p.normal || !p.confidence || !p.edge)
+        if (!p.depth || !p.confidence || (complete && (!p.normal || !p.edge)))
           throw std::invalid_argument("incomplete fusion priors for view " +
                                       std::to_string(v.view_id));
         options.fusion.priors.push_back(p);
       }
-      status = engine.Initialize(options, performance);
+      status = engine.Initialize(options, performance, accuracy);
       if (!status) throw std::invalid_argument(status.message);
     }
     io::ReconstructionWriter files(output, flags);

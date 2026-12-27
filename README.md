@@ -8,7 +8,7 @@ Linux C++17 / CUDA 多视图稠密重建库。输入是已去畸变的针孔影�
 
 - [公开接口](include/acmmp/acmmp.h)和[视图选择](include/acmmp/view_selection.h)对外提供内存 API，[src/sdk/](src/sdk/) 实现 SDK 入口和错误转换。
 - [sdk/](sdk/README.md) 提供打包规则、外部工程接入说明和本地生成的 CPU、CUDA 两套安装目录。构建目标和安装组件统一使用 `acmmp_sdk`。
-- 室内场景可使用[多视角几何筛选](docs/ACMMP_v4.md)和[速度配置](docs/ACMMP_v4_speed.md)。从 2.0 更新的 C++ 调用方请删除 `Options::fusion_stage` 并使用配套头文件重新构建。
+- 室内场景可使用[多视角几何筛选](docs/ACMMP_v4.md)、[速度配置](docs/ACMMP_v4_speed.md)和 [v5 精度配置](docs/ACMMP_v5.md)。从 2.0 更新的 C++ 调用方请删除 `Options::fusion_stage` 并使用配套头文件重新构建。
 
 ## 使用稀疏轨迹自动选帧
 

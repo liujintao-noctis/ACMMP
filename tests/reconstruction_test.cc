@@ -175,8 +175,11 @@ TEST(Prior, ConstantDepth) {
   m.cost.setTo(0);
   auto p = BuildPlanarPrior(m, lens);
   EXPECT_GT(std::accumulate(p.mask.begin(), p.mask.end(), 0), 9000);
-  for (size_t i = 0; i < p.mask.size(); ++i)
-    if (p.mask[i]) EXPECT_FLOAT_EQ(p.planes[i * 4 + 3], 1);
+  for (size_t i = 0; i < p.mask.size(); ++i) {
+    if (p.mask[i]) {
+      EXPECT_FLOAT_EQ(p.planes[i * 4 + 3], 1);
+    }
+  }
 }
 struct Count : ResultSink {
   std::vector<Point> points;
@@ -572,11 +575,115 @@ TEST(Api, RejectsInvalidFinalIterationCounts) {
     EXPECT_EQ(engine.Initialize({}, o).code, Error::kInvalidArgument);
   }
 }
+
+TEST(Api, JointPriorPenaltyRequiresWeightedJointFusionAndAlignedMaps) {
+  Reconstructor engine;
+  Options options;
+  AccuracyOptions accuracy;
+  accuracy.adaptive_joint_score = true;
+  EXPECT_EQ(engine.Initialize(options, {}, accuracy).code, Error::kInvalidArgument);
+  accuracy.adaptive_joint_score = false;
+  accuracy.joint_prior_penalty = .8f;
+  EXPECT_EQ(engine.Initialize(options, {}, accuracy).code, Error::kInvalidArgument);
+  options.fusion_mode = 1;
+  EXPECT_EQ(engine.Initialize(options, {}, accuracy).code, Error::kInvalidArgument);
+  options.fusion.joint_consistency = true;
+  for (float bad : {-1.f, 2.01f, std::numeric_limits<float>::infinity(),
+                    std::numeric_limits<float>::quiet_NaN()}) {
+    accuracy.joint_prior_penalty = bad;
+    EXPECT_EQ(engine.Initialize(options, {}, accuracy).code, Error::kInvalidArgument);
+  }
+  accuracy.joint_prior_penalty = .8f;
+  ASSERT_TRUE(bool(engine.Initialize(options, {}, accuracy)));
+  Result output;
+  auto scene = Synthetic();
+  auto status = engine.Reconstruct(scene, output);
+  EXPECT_EQ(status.code, Error::kInvalidArgument);
+  EXPECT_EQ(status.stage, "validate");
+  std::vector<float> z(127 * 97, 2.f), confidence(z.size(), 1.f);
+  options.fusion.priors.assign(scene.views.size(),
+                               PriorView{z.data(), nullptr, confidence.data(), nullptr, 127, 97});
+  options.max_image_size = 64;
+  ASSERT_TRUE(bool(engine.Initialize(options, {}, accuracy)));
+  status = engine.Reconstruct(scene, output);
+  EXPECT_EQ(status.code, Error::kInvalidArgument);
+  EXPECT_EQ(status.view_id, scene.views[0].view_id);
+  EXPECT_EQ(status.stage, "validate");
+}
+
+TEST(Api, HighCoverageCheckRequiresValidConflictSettings) {
+  Reconstructor engine;
+  Options o;
+  o.fusion_mode = 1;
+  o.fusion.joint_consistency = true;
+  AccuracyOptions accuracy;
+  accuracy.high_coverage_conflict_depth_ratio = .008f;
+  EXPECT_EQ(engine.Initialize(o, {}, accuracy).code, Error::kInvalidArgument);
+  o.fusion.visibility_conflicts = true;
+  EXPECT_EQ(engine.Initialize(o, {}, accuracy).code, Error::kInvalidArgument);
+  o.fusion.visibility_all_views = true;
+  EXPECT_TRUE(bool(engine.Initialize(o, {}, accuracy)));
+  for (float bad : {-1.f, o.free_space_ratio, 1.f, std::numeric_limits<float>::quiet_NaN()}) {
+    accuracy.high_coverage_conflict_depth_ratio = bad;
+    EXPECT_EQ(engine.Initialize(o, {}, accuracy).code, Error::kInvalidArgument);
+  }
+}
+
 #ifdef ACMMP_HAS_CUDA
 Options GpuTestOptions() {
   Options o;
   o.host_memory_budget_mb = 6144;
   return o;
+}
+
+TEST(Gpu, JointPriorCheckPreservesAllMapsAndResetsOnLegacyInitialize) {
+  auto scene = Synthetic();
+  std::vector<float> z(127 * 97, 2.f), confidence(z.size(), 1.f);
+  auto o = GpuTestOptions();
+  o.min_consistent_views = o.fusion_mode = 1;
+  o.use_external_prior = o.external_prior_apd = o.center_cross = o.adaptive_propagation = true;
+  o.apd_taps = 9;
+  o.fusion.joint_consistency = true;
+  o.fusion.visibility_conflicts = o.fusion.visibility_all_views = true;
+  o.fusion.joint_min_score = o.fusion.joint_weak_min_score = .6f;
+  for (size_t i = 0; i < scene.views.size(); ++i) {
+    auto& view = scene.views[i];
+    view.camera.T_cw[3] = 0.;
+    view.source_view_ids = {scene.views[i ^ 1].view_id};
+    view.prior = {z.data(), nullptr, confidence.data(), nullptr, 127, 97};
+  }
+  Reconstructor engine;
+  Result base, checked, reset;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, base)));
+  ASSERT_GT(base.points.size(), 0u);
+  std::vector<std::vector<float>> contradictory(base.maps.size());
+  for (size_t i = 0; i < base.maps.size(); ++i) {
+    auto& prior = contradictory[i];
+    for (float d : base.maps[i].depth) prior.push_back(d < 3.f ? 1.1f * d : .9f * d);
+    o.fusion.priors.push_back({prior.data(), nullptr, confidence.data(), nullptr, 127, 97});
+  }
+  AccuracyOptions accuracy;
+  accuracy.joint_prior_penalty = .8f;
+  accuracy.adaptive_joint_score = true;
+  accuracy.high_coverage_conflict_depth_ratio = .008f;
+  ASSERT_TRUE(bool(engine.Initialize(o, {}, accuracy)));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, checked)));
+  EXPECT_TRUE(checked.points.empty());
+  ASSERT_EQ(base.maps.size(), checked.maps.size());
+  for (size_t i = 0; i < base.maps.size(); ++i) {
+    EXPECT_EQ(base.maps[i].depth, checked.maps[i].depth);
+    EXPECT_EQ(base.maps[i].normal, checked.maps[i].normal);
+    EXPECT_EQ(base.maps[i].cost, checked.maps[i].cost);
+  }
+  ASSERT_TRUE(bool(engine.Initialize(o, {})));
+  ASSERT_TRUE(bool(engine.Reconstruct(scene, reset)));
+  ASSERT_EQ(base.points.size(), reset.points.size());
+  for (size_t i = 0; i < base.points.size(); ++i) {
+    EXPECT_EQ(base.points[i].xyz, reset.points[i].xyz);
+    EXPECT_EQ(base.points[i].normal, reset.points[i].normal);
+    EXPECT_EQ(base.points[i].rgb, reset.points[i].rgb);
+  }
 }
 
 TEST(Gpu, CenterCrossSeesOnePixelWideLinesWithAndWithoutCompactApd) {
@@ -607,7 +714,9 @@ TEST(Gpu, CenterCrossSeesOnePixelWideLinesWithAndWithoutCompactApd) {
       ASSERT_TRUE(bool(engine.Reconstruct(scene, result)));
       for (int i : {19 * w + 63, 48 * w + 26}) {
         EXPECT_EQ(result.maps[0].depth[i] > 0.f, cross);
-        if (cross) EXPECT_LT(result.maps[0].cost[i], 1.e-3f);
+        if (cross) {
+          EXPECT_LT(result.maps[0].cost[i], 1.e-3f);
+        }
       }
     }
   }

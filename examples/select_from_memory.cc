@@ -42,5 +42,6 @@ int main() {
     std::cout << "\n";
   }
   std::cout << report.supported_tracks << " tracks supported by two or more source views\n";
-  return scene.views.size() != images.size() || report.supported_tracks != input.points.size();
+  return scene.views.size() != images.size() ||
+         static_cast<std::size_t>(report.supported_tracks) != input.points.size();
 }

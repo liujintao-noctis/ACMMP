@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #include "core/reconstruction_internal.h"
@@ -18,6 +19,8 @@ struct Rig : ResultSink {
     uint8_t edge = 0;
   };
   Options o;
+  AccuracyOptions accuracy;
+  JointScoreSample sample;
   std::vector<Frame> frames;
   std::vector<Maps> maps;
   std::vector<PriorPixel> priors;
@@ -76,12 +79,212 @@ struct Rig : ResultSink {
     points.clear();
     Statistics stats;
     ValidateOptions(o);
-    FuseDepthMaps(frames, maps, refs, o, pool, *this, stats, cancel);
+    FuseDepthMaps(frames, maps, refs, o, pool, *this, stats, cancel, accuracy, &sample);
     scratch_bytes = stats.scratch_bytes;
     EXPECT_EQ(stats.points, points.size());
     return points.size();
   }
 };
+
+TEST(FusionAccuracy, AdaptiveScoreOnlyHelpsIndependentMultiCameraSupport) {
+  Rig r(3, 16, 16);
+  for (int i = 1; i <= 3; ++i) r.refs[i].clear();
+  r.o.min_consistent_views = 1;
+  auto& f = r.o.fusion;
+  f.joint_consistency = true;
+  f.joint_weak_min_score = .6f;
+  auto fill = [&](int exact) {
+    for (int q = 0; q < 256; ++q) {
+      r.Set(0, 2.f, {0, 0, -1}, q % 16, q / 16);
+      for (int j = 1; j <= 3; ++j) {
+        // A relative depth error of .005 scores exp(-1). Three such
+        // observations can qualify together, but a single one never can.
+        const bool missing = q == 255 && j != 1;
+        const float z = q < exact ? 2.f : 2.01f;
+        r.Set(j, missing ? 0.f : z, {0, 0, -1}, q % 16, q / 16);
+      }
+    }
+  };
+  fill(32);
+  ASSERT_EQ(r.Run(), 32u);
+  EXPECT_EQ(r.sample.eligible, 0u);
+  r.accuracy.adaptive_joint_score = true;
+  EXPECT_EQ(r.Run(), 255u);
+  EXPECT_EQ(r.sample.eligible, 255u);
+  EXPECT_EQ(r.sample.passed, 32u);
+  EXPECT_FLOAT_EQ(r.sample.support_cap, 223.f / 64.f);
+  fill(16);
+  EXPECT_EQ(r.Run(), 255u);
+  EXPECT_FLOAT_EQ(r.sample.support_cap, 4.f);
+  fill(10);
+  EXPECT_EQ(r.Run(), 10u);
+  EXPECT_FLOAT_EQ(r.sample.support_cap, 1.f);
+  fill(120);
+  EXPECT_EQ(r.Run(), 120u);
+  EXPECT_FLOAT_EQ(r.sample.support_cap, 1.f);
+  fill(16);
+  for (int q = 127; q < 256; ++q) r.Set(0, 0.f, {}, q % 16, q / 16);
+  EXPECT_EQ(r.Run(), 16u);  // Too few independent measurements to change the score.
+  EXPECT_EQ(r.sample.eligible, 127u);
+  EXPECT_FLOAT_EQ(r.sample.support_cap, 1.f);
+  r.Set(0, 2.f, {0, 0, -1}, 15, 7);
+  EXPECT_EQ(r.Run(), 128u);
+  EXPECT_EQ(r.sample.eligible, 128u);
+  EXPECT_FLOAT_EQ(r.sample.support_cap, 3.5f);
+}
+
+TEST(FusionAccuracy, CoverageNeedsEnoughPositionsInEachCamera) {
+  for (int width : {7, 8}) {
+    Rig r(3, width, 8);
+    r.o.fusion.joint_consistency = true;
+    r.accuracy.adaptive_joint_score = true;
+    for (int j = 0; j <= 3; ++j)
+      for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < width; ++x) r.Set(j, 2.f, {0, 0, -1}, x, y);
+    EXPECT_EQ(r.Run(), size_t(width * 8));
+    EXPECT_EQ(r.sample.positions, size_t(width * 8));
+    EXPECT_EQ(r.sample.passed, r.sample.positions);
+    ASSERT_EQ(r.sample.high_coverage.size(), 4u);
+    EXPECT_EQ(r.sample.high_coverage[0], width == 8);
+    EXPECT_EQ(std::count(r.sample.high_coverage.begin(), r.sample.high_coverage.end(), 1),
+              width == 8 ? 1 : 0);
+  }
+}
+
+TEST(FusionAccuracy, OneConflictRequiresCoverageAndBetterWeakEvidence) {
+  Rig r(7, 16, 16);
+  r.o.min_consistent_views = 1;
+  auto& f = r.o.fusion;
+  f.joint_consistency = f.visibility_conflicts = f.visibility_all_views = true;
+  r.refs[0] = {1};
+  for (int j : {1, 3, 4, 5, 6, 7}) r.refs[j].clear();
+  r.refs[2] = {3, 4, 5};
+  r.maps[0].cost.at<float>(0, 0) = .25f;
+  // Camera 2 is not paired with 0. Its own three agreeing sources can
+  // establish coverage, but cannot cast any votes for the point in 0.
+  auto fill = [&](float depth, int valid) {
+    for (int j = 2; j <= 5; ++j)
+      for (int q = 0; q < 256; ++q) r.Set(j, q < valid ? depth : 0.f, {0, 0, -1}, q % 16, q / 16);
+  };
+  auto reference_kept = [&] {
+    r.Run();
+    return std::any_of(r.points.begin(), r.points.end(),
+                       [](const Point& p) { return std::abs(p.xyz[2] - 2.f) < 1.e-5f; });
+  };
+  fill(2.018f, 86);
+  EXPECT_TRUE(reference_kept());  // Below the ordinary 1% threshold.
+  r.accuracy.high_coverage_conflict_depth_ratio = .005f;
+  EXPECT_FALSE(reference_kept());
+  EXPECT_EQ(r.sample.positions, 256u);
+  EXPECT_EQ(r.sample.passed, 86u);
+  ASSERT_EQ(r.sample.high_coverage.size(), r.frames.size());
+  EXPECT_TRUE(r.sample.high_coverage[2]);
+  EXPECT_FLOAT_EQ(r.sample.support_cap, 1.f);
+  r.refs[0] = {1, 6};
+  EXPECT_FALSE(reference_kept());
+  r.refs[0].push_back(7);
+  EXPECT_FALSE(reference_kept());
+  r.refs[0] = {1};
+  fill(2.008f, 86);
+  EXPECT_TRUE(reference_kept());  // Within the selected tolerance.
+  fill(2.12f, 86);
+  f.weak_conflict_views = 5;
+  EXPECT_TRUE(reference_kept());  // A jump to another layer requires multiple conflicts.
+  f.weak_conflict_views = 4;
+  EXPECT_FALSE(reference_kept());  // All four measured weak rays still count.
+  fill(2.018f, 86);
+  r.maps[2].cost.at<float>(0, 0) = .25f;
+  EXPECT_TRUE(reference_kept());  // An equal-cost weak ray cannot veto.
+  r.maps[2].cost.at<float>(0, 0) = 0.f;
+  fill(2.018f, 85);
+  EXPECT_TRUE(reference_kept());  // Holes count against coverage.
+  EXPECT_FALSE(r.sample.high_coverage[2]);
+  fill(1.8f, 256);
+  EXPECT_TRUE(reference_kept());  // A nearer measurement is an occluder.
+  r.Set(1, 0.f);
+  EXPECT_FALSE(reference_kept());
+}
+
+TEST(FusionAccuracy, ConfidentDisagreementOnlyRaisesTheMeasuredThreshold) {
+  Rig r(1);
+  r.refs[1].clear();
+  r.o.min_consistent_views = 1;
+  auto& f = r.o.fusion;
+  f.joint_consistency = true;
+  f.joint_weak_min_score = .6f;
+  r.AttachPriors();
+  for (auto& p : r.priors) p.depth = 2.2f;
+  EXPECT_EQ(r.Run(), 1u);
+  r.accuracy.joint_prior_penalty = .8f;
+  EXPECT_EQ(r.Run(), 0u);
+  r.priors[1].confidence = 0.f;
+  ASSERT_EQ(r.Run(), 1u);
+  EXPECT_FLOAT_EQ(r.points[0].xyz[2], 2.f);
+  r.priors[1].confidence = 1.f;
+  r.priors[0].depth = 0.f;
+  EXPECT_EQ(r.Run(), 1u);
+  r.priors[0].depth = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_EQ(r.Run(), 1u);
+  r.priors[0].depth = 100.f;
+  EXPECT_EQ(r.Run(), 1u);
+  r.priors[0].depth = 2.2f;
+  r.priors[0].confidence = std::numeric_limits<float>::infinity();
+  EXPECT_EQ(r.Run(), 1u);
+  r.priors[0].confidence = .4f;
+  for (auto& p : r.priors) p.depth = 2.f;
+  r.Set(1, 0.f);
+  EXPECT_EQ(r.Run(), 0u);  // Even perfect priors cannot vote for missing measurements.
+}
+
+TEST(FusionAccuracy, ConfidenceDepthAndSupportControlThePenalty) {
+  Rig r(3);
+  for (int i = 1; i <= 3; ++i) r.refs[i].clear();
+  r.o.min_consistent_views = 1;
+  auto& f = r.o.fusion;
+  f.joint_consistency = true;
+  r.AttachPriors();
+  r.accuracy.joint_prior_penalty = 1.f;
+  for (auto& p : r.priors) {
+    p.confidence = 1.f / 6.f;
+    p.depth = 2.04f;
+  }
+  for (bool independent : {false, true}) {
+    f.decouple_support_dedup = independent;
+    r.refs[0] = {1};
+    // A 2% discrepancy at half confidence contributes 0.25. One measured
+    // source gives a 1.25x threshold, two give 1.125x, three are unchanged.
+    f.joint_weak_min_score = .79f;
+    EXPECT_EQ(r.Run(), 1u);
+    f.joint_weak_min_score = .81f;
+    EXPECT_EQ(r.Run(), 0u);
+    r.refs[0].push_back(2);
+    EXPECT_EQ(r.Run(), 1u);
+    f.joint_weak_min_score = .9f;
+    EXPECT_EQ(r.Run(), 0u);
+    r.refs[0].push_back(3);
+    EXPECT_EQ(r.Run(), 1u);
+  }
+}
+
+TEST(FusionAccuracy, RequiresOnlyAlignedDepthAndConfidence) {
+  Rig r(2);
+  r.o.fusion.joint_consistency = true;
+  r.accuracy.joint_prior_penalty = .8f;
+  EXPECT_THROW(r.Run(), Status);
+  r.AttachPriors();
+  auto& p = r.o.fusion.priors[1];
+  p.normal = nullptr;
+  p.edge = nullptr;
+  EXPECT_EQ(r.Run(), 1u);
+  p.width = 2;
+  EXPECT_THROW(r.Run(), Status);
+  p.width = 1;
+  p.confidence = nullptr;
+  EXPECT_THROW(r.Run(), Status);
+  p.confidence = &r.priors[1].confidence;
+  p.depth = nullptr;
+  EXPECT_THROW(r.Run(), Status);
+}
 
 TEST(FusionV4, RechecksBothAcceptedAndRejectedEstimatesAfterAClaim) {
   Rig r(2, 3, 35);

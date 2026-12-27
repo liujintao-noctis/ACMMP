@@ -107,7 +107,8 @@ Scene ReadViewPairs(const fs::path& path) {
   }
   return result;
 }
-SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_dir, int max_edge) {
+SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_dir, int max_edge,
+                     bool load_prior_normals) {
   SceneInput result;
   result.scene = ReadViewPairs(path / "pair.txt");
   int n = int(result.scene.views.size());
@@ -117,7 +118,7 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
     if (!fs::is_directory(priors_dir))
       throw std::runtime_error("invalid prior directory: " + priors_dir.string());
     result.prior_depths.resize(n);
-    result.prior_normals.resize(n);
+    if (load_prior_normals) result.prior_normals.resize(n);
     result.prior_confs.resize(n);
     result.prior_edges.resize(n);
   }
@@ -169,7 +170,7 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
         v.prior.width = c.width;
         v.prior.height = c.height;
         auto normal_path = priors_dir / (name + "_normal.dmb");
-        if (fs::is_regular_file(normal_path)) {
+        if (load_prior_normals && fs::is_regular_file(normal_path)) {
           cv::Mat normal = ReadPriorDmb(normal_path, orig_w, orig_h, c.width, c.height, 3);
           result.prior_normals[i] =
               (uint32_t(normal.cols) != c.width || uint32_t(normal.rows) != c.height)
