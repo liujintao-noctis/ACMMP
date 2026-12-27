@@ -27,6 +27,12 @@ XYZ ProjectWorldToCamera(const Lens& c, XYZ p) {
   return {c.K[0] * q[0] / q[2] + c.K[2], c.K[4] * q[1] / q[2] + c.K[5], q[2]};
 }
 XYZ CameraCenterWorld(const Lens& c) { return -cv::Matx33f(c.R).t() * XYZ(c.t); }
+// Adding .5f to the float immediately below .5f rounds to 1, past the
+// half-pixel boundary of a single-row or single-column map.
+int NearestPixel(float coordinate, int extent) {
+  return std::min(int(coordinate + .5f), extent - 1);
+}
+
 bool ValidNormal(XYZ n) {
   float norm2 = n.dot(n);
   return std::isfinite(norm2) && norm2 > 0.25f && norm2 < 2.25f;
@@ -242,8 +248,8 @@ struct FusionPass {
       if (!(uv[0] >= 0.f && uv[0] < other.width - .5f && uv[1] >= 0.f &&
             uv[1] < other.height - .5f))
         continue;
-      if (VisibilityRejected(i, x, y, p, j, int(uv[0] + .5f), int(uv[1] + .5f), uv[2], strong,
-                             weak_votes))
+      if (VisibilityRejected(i, x, y, p, j, NearestPixel(uv[0], other.width),
+                             NearestPixel(uv[1], other.height), uv[2], strong, weak_votes))
         return true;
     }
     return false;
@@ -494,7 +500,7 @@ struct FusionPass {
       auto uv = ProjectWorldToCamera(other, p);
       if (!(uv[0] >= 0 && uv[0] < other.width - .5f && uv[1] >= 0 && uv[1] < other.height - .5f))
         continue;
-      int u = int(uv[0] + .5f), v = int(uv[1] + .5f);
+      int u = NearestPixel(uv[0], other.width), v = NearestPixel(uv[1], other.height);
       if (check_visibility && !f.visibility_all_views &&
           VisibilityRejected(i, x, y, p, j, u, v, uv[2], strong_conflicts, weak_conflicts))
         return 0;
@@ -914,22 +920,18 @@ class SurfaceGrid {
 
 std::FILE* OpenFusionScratchFile(const std::string& scratch_dir) {
 #ifndef _WIN32
-  namespace fs = std::filesystem;
-  std::vector<fs::path> dirs;
-  if (const char* env = std::getenv("TMPDIR"); env && *env) dirs.emplace_back(env);
-  if (!scratch_dir.empty()) dirs.emplace_back(scratch_dir);
-  for (const auto& dir : dirs) {
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec)) continue;
-    std::string tmpl = (dir / "acmmp_fusion_XXXXXX").string();
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    int fd = ::mkstemp(buf.data());
-    if (fd >= 0) {
-      ::unlink(buf.data());
-      if (std::FILE* f = ::fdopen(fd, "w+b")) return f;
-      ::close(fd);
+  // Never redirect a potentially large spill to the system volume when the
+  // caller's selected location is unavailable.
+  const char* dir = scratch_dir.empty() ? std::getenv("TMPDIR") : scratch_dir.c_str();
+  if (dir && *dir) {
+    auto path = (std::filesystem::path(dir) / "acmmp_fusion_XXXXXX").string();
+    int fd = ::mkstemp(path.data());
+    if (fd < 0) return nullptr;
+    if (::unlink(path.c_str()) == 0) {
+      if (auto* file = ::fdopen(fd, "w+b")) return file;
     }
+    ::close(fd);
+    return nullptr;
   }
 #endif
   return std::tmpfile();
@@ -1224,6 +1226,21 @@ void FuseIndependent(const std::vector<Frame>& frames, const std::vector<Maps>& 
   }
 }
 }  // namespace
+FusionStripPlan PlanFusionStrip(const Options& o, int width, int height, size_t sources) {
+  const auto& f = o.fusion;
+  const bool refine = o.fusion_mode == 1 &&
+                      (f.joint_consistency || f.subpixel_match || f.robust_3d_fusion ||
+                       f.max_plane_dist_ratio > 0.f || f.max_plane_dist_m > 0.f);
+  if (width <= 0 || height <= 0 || !sources || (o.fusion_mode == 1 && f.decouple_support_dedup))
+    return {0, 0, false};
+  const size_t per_pixel = refine ? (sources + 1) * sizeof(Observation) + sizeof(StripEstimate)
+                                  : sources * sizeof(int);
+  const size_t row_bytes = size_t(width) * per_pixel;
+  const int rows =
+      std::min(height, refine ? int(std::clamp<size_t>((16u << 20) / row_bytes, 1, 32)) : 32);
+  return {rows, rows * (row_bytes + size_t(width) * sizeof(uint8_t)), refine};
+}
+
 void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& maps,
                    const Neighbors& refs, const Options& o, ThreadPool& pool, ResultSink& sink,
                    Statistics& stats, const std::atomic<bool>& cancel) {
@@ -1241,15 +1258,11 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
   };
   const bool weighted = o.fusion_mode == 1;
   const auto& options = o.fusion;
-  const bool refine =
-      weighted && (options.joint_consistency || options.subpixel_match ||
-                   options.robust_3d_fusion || options.max_plane_dist_ratio > 0.f ||
-                   options.max_plane_dist_m > 0.f || options.decouple_support_dedup);
-  if (refine) {
-    for (const auto& list : refs)
-      if (list.size() >= kMaxObservations)
-        throw Status{Error::kInvalidArgument, "too many fusion sources", "fusion"};
-  }
+  if (maps.size() != frames.size() || refs.size() != frames.size())
+    throw Status{Error::kInvalidArgument, "inconsistent fusion view counts", "fusion"};
+  for (const auto& list : refs)
+    if (list.size() >= kMaxObservations)
+      throw Status{Error::kInvalidArgument, "too many fusion sources", "fusion"};
   if (weighted && (options.prior_completion || !options.priors.empty())) {
     if (options.priors.size() != frames.size())
       throw Status{Error::kInvalidArgument, "wrong fusion prior count", "fusion"};
@@ -1277,13 +1290,12 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
     for (size_t i = 0; i < frames.size(); ++i) {
       auto& f = frames[i];
       auto& c = f.lens;
-      if (c.width <= 0 || c.height <= 0) continue;
-      int count = refs[i].size();
+      const int count = int(refs[i].size());
+      const auto plan = PlanFusionStrip(o, c.width, c.height, count);
+      if (!plan.rows) continue;
       // Workers only read immutable geometry. Recheck all occupancy bits at commit.
-      size_t row_bytes =
-          size_t(c.width) * ((size_t(count) + 1) * sizeof(Observation) + sizeof(StripEstimate));
-      int strip =
-          std::min(c.height, refine ? int(std::clamp<size_t>((16u << 20) / row_bytes, 1, 32)) : 32);
+      const int strip = plan.rows;
+      const bool refine = plan.refine;
       // A hit is the validity bit for the corresponding observation. Reuse
       // the strip without clearing hundreds of bytes of unused geometry per
       // pixel. Each worker resets the small hit list before publishing it.

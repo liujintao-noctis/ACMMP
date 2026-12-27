@@ -52,6 +52,12 @@ Prior BuildPlanarPrior(const Maps& maps, const Lens& lens, cv::Mat* mesh = nullp
                        const cv::Mat* gray = nullptr, const Options* options = nullptr);
 void PackExternalPrior(const PriorView& prior, const Lens& lens, const Options& options,
                        std::vector<float>& planes, std::vector<float>& meta);
+struct FusionStripPlan {
+  int rows;
+  size_t bytes;
+  bool refine;
+};
+FusionStripPlan PlanFusionStrip(const Options&, int width, int height, size_t sources);
 void FuseDepthMaps(const std::vector<Frame>&, const std::vector<Maps>&, const Neighbors&,
                    const Options&, ThreadPool&, ResultSink&, Statistics&, const std::atomic<bool>&);
 void RunReconstruction(const Scene&, Options, ResultSink&, Statistics&, const std::atomic<bool>&,

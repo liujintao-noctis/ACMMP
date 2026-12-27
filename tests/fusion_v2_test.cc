@@ -151,6 +151,39 @@ TEST(FusionV4, PixelRoundTripUsesTheMeasuredRay) {
   EXPECT_EQ(r.Run(), 1u);
 }
 
+TEST(FusionV4, RoundingCannotEscapeASinglePixelSource) {
+  Rig r(3);
+  r.refs[0].resize(2);
+  // This value passes the half-pixel bound, but adding .5f in float rounds to 1.
+  const float edge = std::nextafter(.5f, 0.f);
+  for (int i : {1, 2, 3}) r.frames[i].lens.K[2] = r.frames[i].lens.K[5] = edge;
+  ASSERT_EQ(r.Run(), 1u);
+  r.o.fusion.joint_consistency = true;
+  r.o.fusion.visibility_conflicts = r.o.fusion.visibility_all_views = true;
+  r.o.fusion.weak_conflict_views = 1;
+  r.maps[0].cost.setTo(.2f);
+  ASSERT_EQ(r.Run(), 1u);
+  r.Set(3, 2.1f);
+  EXPECT_EQ(r.Run(), 0u);
+}
+
+TEST(FusionV4, ReplayReservesTheActualStripBuffers) {
+  Options o;
+  const auto legacy = PlanFusionStrip(o, 1600, 1200, 8);
+  EXPECT_EQ(legacy.rows, 32);
+  EXPECT_EQ(legacy.bytes, 32u * 1600 * (8 * sizeof(int) + 1));
+  o.fusion_mode = 1;
+  o.fusion.joint_consistency = true;
+  const auto joint = PlanFusionStrip(o, 1600, 1200, 8);
+  EXPECT_TRUE(joint.refine);
+  EXPECT_GT(joint.bytes, legacy.bytes);
+  EXPECT_LT(joint.rows, 32);
+  EXPECT_EQ(PlanFusionStrip(o, 0, 1200, 8).bytes, 0u);
+  EXPECT_EQ(PlanFusionStrip(o, 1600, 1, 8).rows, 1);
+  o.fusion.decouple_support_dedup = true;
+  EXPECT_EQ(PlanFusionStrip(o, 1600, 1200, 8).bytes, 0u);
+}
+
 TEST(FusionV4, ConflictAndScoreAreIndependentOfLegacyFusion) {
   Rig r(2);
   r.o.fusion_mode = 0;
@@ -735,6 +768,14 @@ TEST(FusionV3, PartitionBoundariesAgreeWithGlobalExternalMerge) {
   EXPECT_EQ(r.scratch_bytes, 0u);
   r.Reverse();
   r.o.host_memory_budget_mb = 16;
+  r.o.scratch_directory = __FILE__;  // A file cannot be used as a scratch directory.
+  try {
+    r.Run();
+    FAIL() << "silently spilled outside scratch_directory";
+  } catch (const Status& s) {
+    EXPECT_EQ(s.code, Error::kIo);
+  }
+  r.o.scratch_directory.clear();
   ASSERT_EQ(r.Run(), first.size());
   EXPECT_GT(r.scratch_bytes, 0u);
   EXPECT_TRUE(std::equal(first.begin(), first.end(), r.points.begin(), [](auto& a, auto& b) {

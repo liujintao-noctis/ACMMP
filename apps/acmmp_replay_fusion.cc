@@ -248,7 +248,7 @@ void ReplayFusion(const ReplayOptions& run) {
   }
   // Peak map loading includes worker-local normal copies. Independent
   // fusion accounts for its candidate runs and grid after loading the maps.
-  size_t pixels = 0, input_bytes = 0, largest = 0, max_sources = 0, max_width = 0;
+  size_t pixels = 0, input_bytes = 0, largest = 0, strip_bytes = 0;
   size_t worker_bytes = 0;
   for (const auto& v : views) {
     if (load_priors) {
@@ -263,22 +263,17 @@ void ReplayFusion(const ReplayOptions& run) {
     largest = std::max(largest, n);
     if (edge_only)
       worker_bytes = std::max(worker_bytes, size_t(v.image.width) * v.image.height);
-    max_width = std::max(max_width, size_t(v.camera.width));
-    max_sources = std::max(max_sources, v.source_view_ids.size());
+    const auto strip = PlanFusionStrip(o, v.camera.width, v.camera.height, v.source_view_ids.size());
+    strip_bytes = std::max(strip_bytes, strip.bytes);
     input_bytes += size_t(v.image.stride) * v.image.height;
     pixels += n;
   }
   worker_bytes = std::max(worker_bytes, 12 * largest);
   size_t load_bytes = input_bytes + worker_bytes * std::min(views.size(), size_t(o.cpu_threads));
-  size_t reduce_bytes =
-      pixels + 65536 * (sizeof(Point) + 27) + 32 * max_sources * sizeof(int) * max_width;
-  // Keep the legacy replay budget when the optional weighted gates are off.
-  // With them on, reserve the optional cost plane and per-pixel support counts too.
-  size_t map_bytes = pixels * (23 + (load_priors ? 21 : int(edge_only)));
-  if (UsesFusionV2(o)) {
-    map_bytes += 4 * pixels;
-    reduce_bytes += 32 * max_width;
-  }
+  size_t reduce_bytes = pixels + 65536 * (sizeof(Point) + 27) + strip_bytes;
+  // All weighted modes can load a cost plane, including the basic weighted average.
+  size_t map_bytes = pixels * (23 + (load_priors ? 21 : int(edge_only)) +
+                               (o.fusion_mode == 1 ? sizeof(float) : 0));
   if (o.fusion_mode == 1 && o.fusion.decouple_support_dedup)
     reduce_bytes = 65536 * (sizeof(Point) + 27) + (1u << 20);
   if (map_bytes + std::max(load_bytes, reduce_bytes) > budget)

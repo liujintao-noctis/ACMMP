@@ -187,7 +187,10 @@ DepthMapStore::DepthMapStore(const std::vector<Frame>& frames, const std::string
     std::string path = scratch + "/acmmp-XXXXXX";
     int fd = mkstemp(path.data());
     if (fd < 0) throw Status{Error::kIo, "cannot create spill file", "store"};
-    unlink(path.c_str());
+    if (unlink(path.c_str()) != 0) {
+      close(fd);
+      throw Status{Error::kIo, "cannot unlink spill file", "store"};
+    }
     void* ptr = MAP_FAILED;
     if (posix_fallocate(fd, 0, bytes) == 0)
       ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
