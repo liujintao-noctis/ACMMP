@@ -17,14 +17,20 @@
 namespace acmmp::detail {
 namespace {
 using XYZ = cv::Vec3f;
+using Occupancy = std::vector<std::vector<uint8_t>>;
+
 XYZ BackprojectToWorld(const Lens& c, float x, float y, float z) {
   XYZ p{z * (x - c.K[2]) / c.K[0], z * (y - c.K[5]) / c.K[4], z};
-  return cv::Matx33f(c.R).t() * (p - XYZ(c.t));
+  const XYZ q = p - XYZ(c.t);
+  // Dot with the columns directly, retaining the Matx reduction order.
+  auto axis = [&](int k) { return XYZ{c.R[k], c.R[k + 3], c.R[k + 6]}.dot(q); };
+  return {axis(0), axis(1), axis(2)};
 }
-XYZ ProjectWorldToCamera(const Lens& c, XYZ p) {
-  auto q = cv::Matx33f(c.R) * p + XYZ(c.t);
-  if (!(q[2] > 0)) return {-1, -1, -1};
-  return {c.K[0] * q[0] / q[2] + c.K[2], c.K[4] * q[1] / q[2] + c.K[5], q[2]};
+XYZ ProjectWorldToCamera(const Lens& c, XYZ p, const float* far_limit = nullptr) {
+  auto axis = [&](int k) { return XYZ(c.R + 3 * k).dot(p) + c.t[k]; };
+  const float z = axis(2);
+  if (!(z > 0) || (far_limit && z >= *far_limit)) return {-1, -1, -1};
+  return {c.K[0] * axis(0) / z + c.K[2], c.K[4] * axis(1) / z + c.K[5], z};
 }
 XYZ CameraCenterWorld(const Lens& c) { return -cv::Matx33f(c.R).t() * XYZ(c.t); }
 // Adding .5f to the float immediately below .5f rounds to 1, past the
@@ -186,6 +192,8 @@ struct FusionPass {
   const std::vector<XYZ>& centers;
   const Options& o;
   FusionStage pass;
+  const Occupancy* occupied = nullptr;
+  const float* conflict_limits = nullptr;
   const Options::FusionOptions& f = o.fusion;
   const bool weighted = o.fusion_mode == 1;
   const bool weak = pass == FusionStage::kWeak;
@@ -244,7 +252,7 @@ struct FusionPass {
     for (int j = 0; j < int(frames.size()); ++j) {
       if (i == j) continue;
       const auto& other = frames[j].lens;
-      auto uv = ProjectWorldToCamera(other, p);
+      auto uv = ProjectWorldToCamera(other, p, conflict_limits ? conflict_limits + j : nullptr);
       if (!(uv[0] >= 0.f && uv[0] < other.width - .5f && uv[1] >= 0.f &&
             uv[1] < other.height - .5f))
         continue;
@@ -537,6 +545,14 @@ struct FusionPass {
         }
         float d = prior ? src[3] : measured;
         if (!(d > 0.f)) return false;
+        if constexpr (refine) {
+          // A claimed ray cannot vote again this pass. Keep the round trip
+          // when its failure could count as a free-space violation. Prior
+          // completion also needs the original test to choose its 2x2 ray.
+          if (!prior && occupied && uv[2] >= d * (1.f - o.free_space_ratio) &&
+              (*occupied)[j][row * other.width + col] == uint8_t(pass))
+            return false;
+        }
         float px = subpixel ? sample.x : float(col), py = subpixel ? sample.y : float(row);
         auto point = BackprojectToWorld(other, px, py, d);
         auto back = ProjectWorldToCamera(c, point);
@@ -700,6 +716,8 @@ struct FusionPass {
     if (joint) {
       // Reduce only the votes left after the coupled path's occupancy recheck.
       for (int k = 1; k < count; ++k) joint_sum += obs[k].joint_score;
+      if (joint_sum <= (count - 1) * std::min(f.joint_min_score, f.joint_weak_min_score))
+        return false;
       const auto& image = frames[ref.view].color;
       const int x = ref.pixel % image.cols, y = ref.pixel / image.cols;
       const bool flat = WeakTexture(image, x, y, f.reliability_max_var);
@@ -1282,10 +1300,22 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
     flush();
     return;
   }
-  std::vector<std::vector<uint8_t>> used;
+  Occupancy used;
   for (auto& map : maps) used.emplace_back(map.depth.total());
+  std::vector<float> conflict_limits;
+  if (weighted && options.visibility_conflicts && options.visibility_all_views) {
+    // At or beyond this Z even the farthest measured pixel cannot satisfy
+    // VisibilityRejected's strict < test. Use the same float multiplication.
+    conflict_limits.resize(maps.size());
+    pool.For(int(maps.size()), [&](int i) {
+      Cancelled(cancel);
+      double farthest;
+      cv::minMaxLoc(maps[i].depth, nullptr, &farthest);
+      conflict_limits[i] = float(farthest) * (1.f - options.conflict_depth_ratio);
+    });
+  }
   auto run = [&](FusionStage pass) {
-    FusionPass fusion{frames, maps, cam_centers, o, pass};
+    FusionPass fusion{frames, maps, cam_centers, o, pass, &used, conflict_limits.data()};
     const uint8_t stage = uint8_t(pass);
     for (size_t i = 0; i < frames.size(); ++i) {
       auto& f = frames[i];
@@ -1309,6 +1339,9 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
         int rows = std::min(strip, c.height - y0);
         pool.For(rows, [&](int row) {
           int y = row + y0;
+          // A worker owns a row of width * (count + 1) observations. Pack
+          // only the votes the serial commit may need, including rejections.
+          auto* next = refine ? observations.data() + size_t(row) * c.width * (count + 1) : nullptr;
           for (int x = 0; x < c.width; ++x) {
             size_t q = size_t(row) * c.width + x;
             if (used[i][y * c.width + x]) {
@@ -1323,7 +1356,7 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
             }
             int hits[kMaxObservations];
             std::fill_n(hits, count, -1);
-            auto* obs = observations.data() + q * (count + 1);
+            auto* obs = next;
             const int need = fusion.Match<true>(i, x, y, refs[i], hits, obs);
             required[q] = 0;
             if (!need) continue;
@@ -1337,20 +1370,31 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
             required[q] = need;
             auto& estimate = estimates[q];
             estimate.observation_count = n;
+            next += n;
             Candidate candidate;
             estimate.accepted = fusion.Estimate(obs, n, need, candidate);
             if (estimate.accepted) estimate.point = candidate.point;
           }
         });
+        // Walk the same packed rows without growing StripEstimate or changing
+        // the strip budget. Only pixels with a nonzero requirement own slots.
+        size_t row_end = 0, next_observation = 0;
         for (size_t q = 0; q < size_t(rows) * size_t(c.width); ++q) {
           size_t offset = size_t(y0) * size_t(c.width) + q;
-          if (!required[q] || used[i][offset]) continue;
+          if (!required[q]) continue;
           if (refine) {
             // Commit in raster order. Only votes claimed earlier in this
             // strip can change the result. Preserve source order and repeat
             // the complete reduction on any change, including rejections.
-            auto* obs = observations.data() + q * (size_t(count) + 1);
             auto& estimate = estimates[q];
+            if (q >= row_end) {
+              const size_t first = q - q % c.width;
+              next_observation = first * (count + 1);
+              row_end = first + c.width;
+            }
+            auto* obs = observations.data() + next_observation;
+            next_observation += estimate.observation_count;
+            if (used[i][offset]) continue;
             int n = 1;
             for (int k = 1; k < estimate.observation_count; ++k) {
               if (used[obs[k].view][obs[k].pixel] == stage) continue;
@@ -1369,6 +1413,7 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
             if (batch.size() == 65536) flush();
             continue;
           }
+          if (used[i][offset]) continue;
           auto* hits = matches.data() + size_t(q) * count;
           // Only unused references can emit. Each source can confirm at most
           // one point per pass, including after the stricter pass used it.

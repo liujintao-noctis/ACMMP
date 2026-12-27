@@ -104,6 +104,58 @@ TEST(FusionV4, RechecksBothAcceptedAndRejectedEstimatesAfterAClaim) {
   EXPECT_NEAR(r.points[0].xyz[0], 0.f, 1e-6f);
 }
 
+TEST(FusionV4, OccupiedSourcesStillCountFreeSpaceViolations) {
+  Rig r(4);
+  r.refs = {{1, 2}, {}, {}, {1, 2, 4}, {}};
+  r.o.min_consistent_views = 1;
+  r.o.min_free_space_violations = 2;
+  r.o.fusion.joint_consistency = true;
+  // View 0 takes both measurements. For view 3 they can no longer vote,
+  // but the failed round trips still contradict its nearer surface.
+  for (int i : {0, 1, 2}) r.Set(i, 2.3f);
+  ASSERT_EQ(r.Run(), 1u);
+  EXPECT_NEAR(r.points[0].xyz[2], 2.3f, 1e-6f);
+  for (int i : {0, 1, 2}) r.Set(i, 2.f);
+  EXPECT_EQ(r.Run(), 2u);
+  r.o.min_consistent_views = 2;
+  EXPECT_EQ(r.Run(), 1u);
+}
+
+TEST(FusionV4, PackedRowsRetainRasterOrderWithVariableSupport) {
+  constexpr int width = 13, height = 67;
+  Rig r(3, width, height);
+  r.refs = {{1, 2, 3}, {}, {}, {}};
+  r.o.min_consistent_views = 1;
+  r.o.fusion.joint_consistency = true;
+  std::vector<int> accepted;
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int pixel = y * width + x;
+      const int hits = pixel % 4;
+      const bool valid = pixel % 7 != 0;
+      r.Set(0, valid ? 2.f : 0.f, {0, 0, -1}, x, y);
+      for (int j = 1; j <= 3; ++j) r.Set(j, j <= hits ? 2.f : 0.f, {0, 0, -1}, x, y);
+      if (valid && hits) accepted.push_back(pixel);
+    }
+  }
+  ASSERT_EQ(r.Run(), accepted.size());
+  for (size_t i = 0; i < accepted.size(); ++i) {
+    EXPECT_NEAR(r.points[i].xyz[0], .02f * (accepted[i] % width), 1e-6f);
+    EXPECT_NEAR(r.points[i].xyz[1], .02f * (accepted[i] / width), 1e-6f);
+  }
+}
+
+TEST(FusionV4, WeakThresholdMayBeLowerThanTexturedThreshold) {
+  Rig r(2);
+  r.o.fusion.joint_consistency = true;
+  r.o.fusion.joint_min_score = .5f;
+  r.o.fusion.joint_weak_min_score = .3f;
+  for (int i : {1, 2}) r.Set(i, 2.01f);
+  EXPECT_EQ(r.Run(), 1u);
+  r.o.fusion.reliability_max_var = 0.f;
+  EXPECT_EQ(r.Run(), 0u);
+}
+
 TEST(FusionV4, JointScoreUsesRadiansAndOnlySupportingSources) {
   Rig r(3);
   auto& f = r.o.fusion;
@@ -229,6 +281,25 @@ TEST(FusionV4, UnpairedCamerasMayVetoButNeverSupport) {
   r.Set(4, 2.f);
   EXPECT_EQ(r.Run(), 1u);
   r.Set(2, 0.f);
+  EXPECT_EQ(r.Run(), 0u);
+}
+
+TEST(FusionV4, VisibilityDepthBoundIsStrictAndUsesTheWholeMap) {
+  Rig r(3, 2);
+  r.refs[0].resize(2);
+  auto& f = r.o.fusion;
+  f.joint_consistency = f.visibility_conflicts = f.visibility_all_views = true;
+  f.strong_conflict_views = 1;
+  f.conflict_depth_ratio = .5f;
+  r.frames[3].color.at<cv::Vec3b>(0, 1) = {250, 250, 250};
+  r.Set(3, 4.f);
+  ASSERT_EQ(r.Run(), 1u);  // 2 == 4 * (1 - 0.5) is not a violation.
+  r.Set(3, std::nextafter(4.f, 5.f));
+  EXPECT_EQ(r.Run(), 0u);
+  r.Set(3, 0.f);
+  r.Set(3, 5.f, {0, 0, -1}, 1);
+  EXPECT_EQ(r.Run(), 1u);  // Only the projected ray can cast a veto.
+  r.frames[3].lens.K[2] = 1.f;
   EXPECT_EQ(r.Run(), 0u);
 }
 
