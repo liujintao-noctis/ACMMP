@@ -37,7 +37,8 @@ LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel,
   p.available = free_bytes > reserve ? free_bytes - reserve : 0;
   if (o.gpu_memory_budget_mb)
     p.available = std::min(p.available, size_t(o.gpu_memory_budget_mb) * MiB);
-  p.workspace = pixels * bytes_per_pixel + 2 * MiB;
+  const size_t anchor_bytes = ApdAnchorSlots(o) * 2 * sizeof(int16_t);
+  p.workspace = pixels * (bytes_per_pixel + anchor_bytes) + 2 * MiB;
   p.texture = size_t((width + 127) / 128) * 512 * ((height + 31) / 32) * 32 + 65536;
   // Budget disjoint reference/source textures and both depth generations conservatively.
   const size_t streams_bytes = p.workspace + 2 * (sources + 1) * p.texture;

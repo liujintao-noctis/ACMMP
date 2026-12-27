@@ -64,4 +64,10 @@ LevelPlan PlanLevel(const Options& o, size_t free_bytes, size_t bytes_per_pixel,
                     int height, int sources, int count, size_t total_pixels,
                     size_t max_input_pixels, int hardware_threads,
                     size_t previous_resident_bytes = 0);
+
+// Every APD workspace has one short2 per anchor. Compact patterns also keep
+// a count plane, even when only a prefix of views fits the reference cache.
+inline int ApdAnchorSlots(const Options& o) {
+  return o.use_external_prior && o.external_prior_apd ? o.apd_num_anchors + (o.apd_taps != 25) : 0;
+}
 }  // namespace acmmp::detail

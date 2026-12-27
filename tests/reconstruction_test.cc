@@ -726,6 +726,38 @@ TEST(Gpu, ApdWithoutPriorPreservesDefaultMaps) {
   }
 }
 
+TEST(Gpu, LegacyApdRetainsDonorsBeyondSignedShortCoordinates) {
+  // At (32768, 8) the first APD ray points right into a textured strip.
+  // The center has no photometric support of its own.
+  constexpr int x0 = 32768, y0 = 8, w = x0 + 64, h = 13;
+  std::vector<uint8_t> gray(w * h, 128);
+  std::vector<float> z(w * h, 2.f);
+  for (int y = 0; y < h; ++y)
+    for (int x = x0 + 14; x < w; ++x) gray[y * w + x] = uint8_t(96 + (71 * x + 13 * y) % 64);
+  auto scene = Synthetic();
+  for (auto& v : scene.views) {
+    v.camera.width = w;
+    v.camera.height = h;
+    v.camera.intrinsic = {10000, 0, x0, 0, 10000, y0, 0, 0, 1};
+    v.camera.T_cw[3] = 0;
+    v.image = {gray.data(), w, h, w, PixelFormat::kGray8};
+    v.prior = {z.data(), nullptr, nullptr, nullptr, w, h};
+  }
+  auto o = GpuTestOptions();
+  o.use_external_prior = o.external_prior_apd = true;
+  o.apd_taps = 25;
+  o.apd_num_anchors = 1;
+  o.min_scale_size = w;
+  o.patchmatch_iterations = 1;
+  o.geometric_iterations = 0;
+  Reconstructor engine;
+  Result result;
+  ASSERT_TRUE(bool(engine.Initialize(o)));
+  auto status = engine.Reconstruct(scene, result);
+  ASSERT_TRUE(bool(status)) << status.message;
+  EXPECT_GT(result.maps.front().depth[y0 * w + x0], 0.f);
+}
+
 TEST(Gpu, CompactApdVerifiesDonorsAndCenter) {
   // An exactly constant center can only obtain support from the textured strip on its right.
   auto scene = Synthetic();

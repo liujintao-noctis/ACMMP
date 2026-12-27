@@ -140,6 +140,25 @@ TEST_F(LevelPlanner, SourceCountChangesDeviceCapacity) {
   ExpectResourceError([&] { by_sources(32); });
 }
 
+TEST_F(LevelPlanner, AllApdLayoutsReserveAnchorsBeforeSelectingStreams) {
+  o.use_external_prior = o.external_prior_apd = true;
+  o.apd_num_anchors = 6;
+  o.gpu_memory_budget_mb = o.gpu_memory_reserve_mb = 0;
+  o.gpu_streams = 2;
+  for (int taps : {9, 13, 25}) {
+    o.apd_taps = taps;
+    const size_t extra = kPixels * (taps == 25 ? 6 : 7) * 4;
+    const size_t one = kOneStream + extra;
+    ExpectResourceError([&] { Plan(kSafety + one - 1); });
+    auto plan = Plan(kSafety + 2 * one - 1);
+    EXPECT_EQ(plan.workspace, kWorkspace + extra);
+    EXPECT_EQ(plan.streams, 1);
+    EXPECT_EQ(Plan(kSafety + 2 * one).streams, 2);
+  }
+  o.use_external_prior = false;
+  EXPECT_EQ(Plan().workspace, kWorkspace);
+}
+
 TEST_F(LevelPlanner, CoarserLevelCanIncreaseConcurrencyWithSameBudget) {
   o.gpu_memory_budget_mb = 200;
   const auto fine = Plan();

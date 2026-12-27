@@ -69,8 +69,8 @@ __global__ void MarkApdInteriors(Inputs* src, Buffers b, PatchMatchParams p) {
   b.snapshot_cost[i] = donor ? -meta.z : meta.z;
 }
 
-// V1 uses absolute coordinates and a sentinel per direction. Compact APD stores a count
-// followed by dense, direction-major offsets, including for images wider than SHRT_MAX.
+// Store offsets bounded by apd_max_radius, even on images wider than SHRT_MAX.
+// V1 has a slot per direction (zero means absent). Compact APD packs valid offsets.
 template <bool Compact>
 __global__ void BuildApdAnchors(Inputs* src, Buffers b, PatchMatchParams p) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -84,7 +84,7 @@ __global__ void BuildApdAnchors(Inputs* src, Buffers b, PatchMatchParams p) {
   if constexpr (Compact) {
     if (!out[0].y || p.apd_center_weight == 1.f || p.apd_trigger_cost == 2.f) return;
   } else {
-    for (int k = 0; k < k_num; ++k) out[k] = make_short2(-1, -1);
+    for (int k = 0; k < k_num; ++k) out[k] = make_short2(0, 0);
   }
   if (!p.use_ext_prior || !b.ext_meta || !b.ext_prior) return;
   if (p.reference[idx].w >= p.ext_low_tex_var) return;
@@ -147,7 +147,7 @@ __global__ void BuildApdAnchors(Inputs* src, Buffers b, PatchMatchParams p) {
         const float plane_err = fabsf(nc.x * xq + nc.y * yq + nc.z * zq + dc);
         if (plane_err > p.apd_plane_rel * cm.z) continue;
         if (Vec3DotVec3(nc, nq) < 0.9063f) continue;
-        out[k] = make_short2(static_cast<short>(qx), static_cast<short>(qy));
+        out[k] = make_short2(qx - x, qy - y);
       }
       break;
     }
@@ -167,9 +167,9 @@ __device__ __forceinline__ float ApdAnchorNccCost(const cudaTextureObject_t ref_
   for (int k = 0; k < k_num; ++k) {
     const short2 q = anchors[k * stride];
     if constexpr (Taps == 25) {
-      if (q.x < 0) continue;
+      if (q.x == 0 && q.y == 0) continue;
     }
-    const int2 qi = Taps == 25 ? make_int2(q.x, q.y) : make_int2(p.x + q.x, p.y + q.y);
+    const int2 qi = make_int2(p.x + q.x, p.y + q.y);
     const float zq = H[6] * qi.x + H[7] * qi.y + H[8];
     const float z_margin = Taps == 25 ? 0.f : 2.f * (fabsf(H[6]) + fabsf(H[7]));
     if (!(zq > z_margin) || !isfinite(zq)) continue;

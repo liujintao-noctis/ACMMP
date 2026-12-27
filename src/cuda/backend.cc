@@ -176,27 +176,20 @@ class Engine final : public Backend {
       : options_(o), stats_(stats), launch_(launch), capacity_(size_t(width) * height) {
     tex_limit_ = plan.texture_limit;
     workspace_bytes_ = plan.streams * plan.workspace;
-    // Compact APD stores a coalesced count plane followed by k planes of short offsets.
-    const int anchor_slots = o.apd_num_anchors + (o.apd_taps != 25);
-    if (o.use_external_prior && o.external_prior_apd && o.apd_taps != 25) {
-      const size_t extra = capacity_ * anchor_slots * sizeof(short2);
-      workspace_bytes_ += plan.streams * extra;
+    static_assert(sizeof(short2) == 2 * sizeof(int16_t));
+    const int anchor_slots = ApdAnchorSlots(o);
+    if (anchor_slots && o.apd_taps != 25 && plan.cache_apd_references &&
+        o.geometric_iterations > 0) {
+      // PlanLevel already reserved each stream's private anchor buffer.
       const size_t reserved = workspace_bytes_ + 32 * MiB;
-      if (reserved + 2 * views * plan.streams * plan.texture > plan.available)
-        throw Status{Error::kResource, "GPU budget insufficient for compact APD", "allocate"};
-      tex_limit_ = std::min(tex_limit_, (plan.available - reserved) / plan.texture);
-      stats.levels.back().workspace_bytes += extra;
-      stats.levels.back().texture_limit = tex_limit_;
-      if (plan.cache_apd_references && o.geometric_iterations > 0) {
-        const size_t entry = 3 * capacity_ * sizeof(float4) + extra;
-        cached_views_ = ReferenceCacheCount(plan.available, reserved, tex_limit_ * plan.texture,
-                                            entry, stats.views.size());
-        if (cached_views_) {
-          anchor_stride_ = capacity_ * anchor_slots;
-          references_ = std::make_unique<Allocation<float4>>(3 * cached_views_ * capacity_);
-          anchors_ = std::make_unique<Allocation<short2>>(cached_views_ * anchor_stride_);
-          workspace_bytes_ += cached_views_ * entry;
-        }
+      anchor_stride_ = capacity_ * anchor_slots;
+      const size_t entry = 3 * capacity_ * sizeof(float4) + anchor_stride_ * sizeof(short2);
+      cached_views_ = ReferenceCacheCount(plan.available, reserved, tex_limit_ * plan.texture,
+                                         entry, stats.views.size());
+      if (cached_views_) {
+        references_ = std::make_unique<Allocation<float4>>(3 * cached_views_ * capacity_);
+        anchors_ = std::make_unique<Allocation<short2>>(cached_views_ * anchor_stride_);
+        workspace_bytes_ += cached_views_ * entry;
       }
     }
     for (int i = 0; i < plan.streams; i++)
