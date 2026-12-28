@@ -111,6 +111,7 @@ void ReplaySeeds(Arguments& args, const fs::path& input, const fs::path& output,
 
 void Run(Arguments args) {
   auto mode = args.Take("--mode");
+  cv::setNumThreads(mode == "gs-seed" ? 0 : 1);
   const fs::path input = args.Take("--in"), output = args.Take("--out");
   int threads = 6;
   args.Read("--threads", threads);
@@ -176,7 +177,6 @@ int main(int argc, char** argv) {
     return argc == 1;
   }
   try {
-    cv::setNumThreads(1);
     Run(Arguments(argc, argv));
     return 0;
   } catch (const acmmp::Status& s) {

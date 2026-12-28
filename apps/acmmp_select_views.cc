@@ -174,7 +174,8 @@ int main(int argc, char** argv) {
     return argc == 2 && std::string(argv[1]) == "--help" ? 0 : 1;
   }
   try {
-    cv::setNumThreads(1);
+    // Avoid starting a TBB arena for the geometry-only seed selector.
+    cv::setNumThreads(argc == 3 ? 1 : 0);
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
 #ifdef ACMMP_HAS_GS_SEED
