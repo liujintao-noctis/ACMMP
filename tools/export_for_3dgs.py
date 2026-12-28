@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 r"""Export an ACMMP v3 scene and fused cloud for COLMAP-based splat trainers.
 
+This compatibility adapter reads existing dense artifacts. For a native
+SceneSeedContract v1 bundle use acmmp_reconstruct --profile gs-seed.
+
     python3 tools/export_for_3dgs.py --scene selected --maps-dir dense \
         --priors-dir priors --out train --init-gaussians
     python3 tools/export_for_3dgs.py --scene selected --ply dense/ACMMP_model.ply \

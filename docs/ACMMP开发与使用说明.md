@@ -43,30 +43,32 @@ pair.txt 首项是视图数。随后按顺序写参考 ID、源视图数以及�
 ### COLMAP
 
 ```bash
-python3 tools/convert_colmap.py /data/rectified_scene /data/mvs_input \
+python3 tools/convert_colmap.py ./rectified_scene ./mvs_input \
   --sources 6 --limit 96
 ```
 
 要求目录内已有 images 和 sparse/0 中的 cameras.bin、images.bin、points3D.bin。支持 SIMPLE_PINHOLE、PINHOLE，转换时将 COLMAP 半像素原点统一到 SDK。使用有效稀疏点深度的 1% 和 99% 分位值估计范围，保留原有扩展系数。共视评分按共享点数，剔除三角化角度第 75 百分位小于 1° 的候选。可通过 --selection 加载含 name、sources_by_ref_id 的 CSV，通过 --split 传入带 training 名单的 JSON。--edge 用于提前生成小图。工具默认转 JPG，编码变化在 A/B 前完成。旧脚本名称仍支持传入独立的模型文件路径。
 
-### Nova
+### 已校正的米制序列
 
 ```bash
-python3 tools/prepare_nova.py /data/nova/head006 /data/mvs_head006 --count 48 --sources 6
+python3 tools/prepare_rectified.py ./rectified ./mvs_input --count 48 --sources 6
 ```
 
-这里输入已准备的 1024×720 中间左目校正图。目录中需要 images 和 geometry.npz，后者包含 K、poses、names、train、held。只读取训练列表内图像和相机矩阵，排除留出帧，不使用预制三维种子。每张图的 16×12 个射线分别在 0.4、0.8、1.6、3.2 米采样。保留源图可见且交角 1°～30° 的样本，按有效样本数选择邻图。该转换针对本批米制 Nova 输入，默认搜索 0.2～4.0 米。
+这里输入已准备的 1024×720 中间左目校正图。目录中需要 images 和 geometry.npz，后者包含 K、poses、names、train、held。只读取训练列表内图像和相机矩阵，排除留出帧，不使用预制三维种子。每张图的 16×12 个射线分别在 0.4、0.8、1.6、3.2 米采样。保留源图可见且交角 1°～30° 的样本，按有效样本数选择邻图。该转换针对米制序列，默认搜索 0.2～4.0 米。
 
 ## 4. 调用 SDK 与命令行
 
 ```bash
-./install/bin/acmmp_reconstruct --input /data/mvs_input \
-  --output /data/3DMVS/results/run_01 \
+./install/bin/acmmp_reconstruct --input ./mvs_input \
+  --output ./results/run_01 \
   --config config/acmmp_config.yaml --cpu-threads 4 --gpu-streams 2 \
   --gpu-memory-mb 4096 --save-cost 1
 ```
 
-旧入口 ./install/bin/ACMMP /data/mvs_input 默认输出到输入目录的 ACMMP 子目录，已存在则报错。新版 CLI 先读配置，再覆盖命令行显式参数。输出目录须不存在。失败时可能留下部分诊断数据，自动化应检查返回值和 stats.json。
+缺省档位为 --profile dense。若要只导出初始化种子，参见 [gs-seed 契约](scene_seed_contract_v1.md)。
+
+旧入口 ./install/bin/ACMMP ./mvs_input 默认输出到输入目录的 ACMMP 子目录，已存在则报错。新版 CLI 先读配置，再覆盖命令行显式参数。输出目录须不存在。失败时可能留下部分诊断数据，自动化应检查返回值和 stats.json。
 
 SDK 内存入口示例见 examples/reconstruct_from_memory.cc。先用 Options 初始化，随后构建 Scene。图像缓冲区归调用方所有，支持 Gray8、RGB8、BGR8 和带行间距的内存，请保持有效直至同步调用返回。
 
@@ -100,10 +102,10 @@ if (status) status = engine.Reconstruct(scene, result);
 ### 离线调优
 
 ```bash
-./install/bin/acmmp_benchmark --input /data/mvs_input --output /data/tune_01 \
+./install/bin/acmmp_benchmark --input ./mvs_input --output ./tune_01 \
   --config config/acmmp_config.yaml --repeat 3
-./install/bin/acmmp_reconstruct --input /data/mvs_input \
-  --output /data/3DMVS/results/run_02 --profile /data/tune_01/profile.json
+./install/bin/acmmp_reconstruct --input ./mvs_input \
+  --output ./results/run_02 --profile ./tune_01/profile.json
 ```
 
 每轮单进程依次测试 CPU 和流配置。首轮预热，正式计时取中位数。输出签名不同直接中止，耗时距最快不超过 5% 时优先较少流、较少 CPU 线程。工具默认只保留各次统计与签名，--keep-trials 保留各次完整结果。未传 `--max-size` 时沿用重建配置。调优文件的 `edge` 为最终层实际最大长边。硬件、分辨率或输入模式改变后建议重新调优。
@@ -117,11 +119,11 @@ if (status) status = engine.Reconstruct(scene, result);
 - stats.json 的 total_ms 包括 SDK 计算及回调耗时，文件输入解码、进程启动和最终关闭文件额外计时。各流与 CPU 任务重叠，累计阶段时间不能相加代替总耗时。gpu_bytes 是显式分配的保守估算。gpu_wait_ms 和 cpu_wait_ms 是调度器未取得进展而等待对应任务的时间。
 
 ```bash
-python3 tools/evaluate_reconstruction.py /data/3DMVS/results/run_02 /data/quality_02 \
-    --baseline /data/3DMVS/results/run_01
+python3 tools/evaluate_reconstruction.py ./results/run_02 ./quality_02 \
+    --baseline ./results/run_01
 ```
 
-需启用深度、法线、点云输出。基准比较额外依赖 SciPy。报告统计共同有效像素相对深度差和两方向各最多 10 万点到另一完整点集的最近邻距离。可添加 --board 检验本次 Nova 的 Z=0 板面，采用世界 X、Y 绝对值小于 0.95、0.70 米的内部区域。评测用输入射线与已知板面的交点划定范围，同时报告有效覆盖率和离群点。标定板参与过相机位姿估计，板面结果只能用于条件一致性检查。
+需启用深度、法线、点云输出。基准比较额外依赖 SciPy。报告统计共同有效像素相对深度差和两方向各最多 10 万点到另一完整点集的最近邻距离。可添加 --board 检验世界坐标中的 Z=0 板面，采用世界 X、Y 绝对值小于 0.95、0.70 米的内部区域。评测用输入射线与已知板面的交点划定范围，同时报告有效覆盖率和离群点。标定板参与过相机位姿估计，板面结果只能用于条件一致性检查。
 
 ## 自动选帧和融合回放
 
