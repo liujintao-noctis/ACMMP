@@ -1,8 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -320,11 +320,12 @@ TEST(DepthRefine, StrictEdgeDepthAndInvalidPixelBarriers) {
 }
 
 struct Scratch {
-  fs::path dir =
-      fs::current_path() /
-      ("post-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::path dir;
   Scratch() {
-    if (!fs::create_directory(dir)) throw std::runtime_error("scratch exists");
+    // Parallel CTest processes can observe the same steady-clock tick.
+    auto pattern = (fs::current_path() / "post-test-XXXXXX").string();
+    if (!mkdtemp(pattern.data())) throw std::runtime_error("cannot create test directory");
+    dir = pattern;
   }
   ~Scratch() {
     std::error_code ec;
