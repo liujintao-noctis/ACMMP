@@ -167,6 +167,20 @@ class AccuracyReplayTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing or misaligned priors for view 42", result.stderr)
         self.assertFalse(out.exists())
+        empty_cfg = self.root / "empty_cfg"
+        result = subprocess.run([binary, "--input", self.root, "--output", empty_cfg,
+                                 "--config", ""], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("empty --config", result.stderr)
+        self.assertFalse(empty_cfg.exists())
+
+    def test_empty_config_rejected_and_optional_edge_only_priors_allowed(self):
+        self.replay("empty-config", "--config", "", preset=False, error="empty --config")
+        self.config.write_text(self.config.read_text() + "  joint_prior_penalty: 0\n")
+        summary, cloud = self.replay("edge-only-no-edges", "--priors", self.priors)
+        self.assertEqual(summary["joint_prior_penalty"], 0)
+        self.assertEqual(summary["emitted"], 16)
+        self.assertTrue(cloud)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Compare complete v4-fast reconstruction outputs, optionally including generated priors.
+"""Compare complete V5 reconstruction outputs, optionally including generated priors.
 
 This is a strict byte comparison. Timings and machine-specific diagnostics are
 excluded. Run it on two separate output directories before removing the maps.

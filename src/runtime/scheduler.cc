@@ -453,7 +453,10 @@ void RunReconstruction(const Scene& scene, Options o, ResultSink& sink, Statisti
                    [](const View& view) { return view.prior.depth; }))
     o.use_external_prior = false;
   auto* report = dynamic_cast<ReportingSink*>(&sink);
-  if (report) report->apd = {};
+  if (report) {
+    report->apd = {};
+    report->sample = {};
+  }
   stats.views.resize(scene.views.size());
   int count = refs.size(), levels = 0, sources = 0, edge = 0;
   int min_sources = int(refs.front().size());

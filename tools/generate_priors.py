@@ -833,13 +833,17 @@ class _LocalBlockCache:
         x = inputs[0]
         # Run partial final windows and any other layout at the original batch size.
         if (not torch.is_tensor(x) or x.ndim != 3 or x.size(0) != 4
-                or x.dtype != torch.float32 or x.layout != torch.strided):
+                or x.dtype != torch.float32 or x.layout != torch.strided
+                or not x.is_contiguous()):
             self.tokens = self.output = None
             return
         # Match actual tokens, including positional embeddings and signed zeros.
-        if (self.tokens is not None and x.device == self.tokens.device
+        prev_output = self.output
+        self.output = None
+        if (self.tokens is not None and prev_output is not None
+                and x.device == self.tokens.device
                 and torch.equal(x[:2].view(torch.int32), self.tokens.view(torch.int32))):
-            self.prefix = self.output
+            self.prefix = prev_output
             self.hits += 1
         self.tokens = x[2:].clone()
         if self.prefix is not None:

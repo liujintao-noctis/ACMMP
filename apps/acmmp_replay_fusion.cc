@@ -46,11 +46,16 @@ ReplayOptions ParseArguments(int argc, char** argv) {
   run.output = take("--output");
   auto& f = run.options.fusion;
   if (args.count("--priors")) run.priors = take("--priors");
-  if (args.count("--config") || !run.priors.empty()) {
+  if (args.count("--config")) {
+    auto path = take("--config");
+    if (path.empty()) throw std::invalid_argument("empty --config");
     io::OutputOptions output;
     PerformanceOptions performance;
-    io::LoadPatchMatchConfig(args.count("--config") ? take("--config") : "", run.options, output,
-                             performance, run.accuracy);
+    io::LoadPatchMatchConfig(path, run.options, output, performance, run.accuracy);
+  } else if (!run.priors.empty()) {
+    io::OutputOptions output;
+    PerformanceOptions performance;
+    io::LoadPatchMatchConfig({}, run.options, output, performance, run.accuracy);
   }
   if (args.count("--cpu-threads"))
     run.options.cpu_threads = io::ParseInteger(take("--cpu-threads"));
@@ -243,11 +248,15 @@ void ReplayFusion(const ReplayOptions& run) {
     std::ostringstream name;
     name << std::setw(8) << std::setfill('0') << v.view_id;
     if (edge_only) {
-      auto& mask = input.prior_edges[i];
-      mask = io::ReadPriorEdge(run.priors / (name.str() + "_edge.png"),
-                               {int(v.image.width), int(v.image.height)}, f.color.size());
-      o.fusion.priors[i] = {nullptr,        nullptr,        nullptr, mask.ptr<uint8_t>(),
-                            v.camera.width, v.camera.height};
+      auto edge_path = run.priors / (name.str() + "_edge.png");
+      uint8_t* edge_ptr = nullptr;
+      if (fs::is_regular_file(edge_path)) {
+        auto& mask = input.prior_edges[i];
+        mask =
+            io::ReadPriorEdge(edge_path, {int(v.image.width), int(v.image.height)}, f.color.size());
+        edge_ptr = mask.ptr<uint8_t>();
+      }
+      o.fusion.priors[i] = {nullptr, nullptr, nullptr, edge_ptr, v.camera.width, v.camera.height};
     }
     auto dir = run.maps / ("2333_" + name.str());
     auto& m = maps[i];
@@ -293,7 +302,7 @@ void ReplayFusion(const ReplayOptions& run) {
 
 int main(int argc, char** argv) {
   if (argc == 1 || std::string(argv[1]) == "--help") {
-    std::cout << "acmmp_replay_fusion --input DIR --maps DIR --output NEW_DIR "
+    std::cout << "acmmp_replay_fusion --input DIR --maps DIR --output NEW_DIR [--priors DIR] "
                  "[--cpu-threads N] [--host-memory-mb MB] [--config YAML] [--reverse 1] "
                  "[--fusion-mode 0|1] [--max-normal-angle DEG] [--free-space-violations N] "
                  "[--free-space-ratio F] [--min-consistent-views N] "

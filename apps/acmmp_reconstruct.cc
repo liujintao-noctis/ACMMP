@@ -54,9 +54,13 @@ int main(int argc, char** argv) {
     flags.save_cost = legacy;
     std::filesystem::path priors_dir;
     if (args.count("--priors")) priors_dir = get("--priors");
-    if (args.count("--config") || !priors_dir.empty())
-      io::LoadPatchMatchConfig(args.count("--config") ? get("--config") : "", options, flags,
-                               performance, accuracy);
+    if (args.count("--config")) {
+      auto path = get("--config");
+      if (path.empty()) throw std::invalid_argument("empty --config");
+      io::LoadPatchMatchConfig(path, options, flags, performance, accuracy);
+    } else if (!priors_dir.empty()) {
+      io::LoadPatchMatchConfig({}, options, flags, performance, accuracy);
+    }
     auto num = [&](const char* key, int& x) {
       if (args.count(key)) x = io::ParseInteger(get(key));
     };

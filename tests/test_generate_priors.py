@@ -327,6 +327,48 @@ class LocalFeatureTest(unittest.TestCase):
             blocks[1](x[2:6])
             self.assertEqual(blocks[1].batches, [4, 4])
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
+    def test_noncontiguous_and_failed_forward_never_reuse_stale_output(self):
+        import torch
+
+        class FlakyBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fail_next = False
+                self.batches = []
+
+            def forward(self, x):
+                self.batches.append(len(x))
+                if self.fail_next:
+                    self.fail_next = False
+                    raise RuntimeError("transient OOM")
+                return x * 3
+
+        blocks = [FlakyBlock().eval() for _ in range(24)]
+        encoder = SimpleNamespace(alt_start=8, rope_start=8, blocks=blocks)
+        backbone = SimpleNamespace(name="vitl", pretrained=encoder)
+        model = SimpleNamespace(model=SimpleNamespace(backbone=backbone))
+        args = options("da3_moge_fast", "--chunk-size", "4", "--stride", "2")
+        args.fast_local = True
+        x = torch.arange(48, dtype=torch.float32).reshape(8, 2, 3)
+        with torch.no_grad(), ExitStack() as stack:
+            caches = gp._cache_da3_blocks(stack, model, args)
+            # Non-contiguous tensor must bypass cache cleanly without raising.
+            non_contig = x[:4].transpose(1, 2)
+            self.assertFalse(non_contig.is_contiguous())
+            self.assertTrue(torch.equal(blocks[0](non_contig), non_contig * 3))
+            self.assertEqual(caches[0].hits, 0)
+            # After window 1 succeeds and window 2 fails mid-forward, window 3
+            # matching window 2's tail must NOT reuse window 1's stale output.
+            self.assertTrue(torch.equal(blocks[1](x[:4]), x[:4] * 3))
+            blocks[1].fail_next = True
+            with self.assertRaisesRegex(RuntimeError, "transient OOM"):
+                blocks[1](x[2:6])
+            out = blocks[1](x[4:8])
+            self.assertTrue(torch.equal(out, x[4:8] * 3))
+            self.assertEqual(caches[1].hits, 1)
+            self.assertEqual(blocks[1].batches, [4, 2, 4])
+
 
 class PipelineTest(unittest.TestCase):
     def test_priors_never_overwrite_old_files_or_follow_output_links(self):
