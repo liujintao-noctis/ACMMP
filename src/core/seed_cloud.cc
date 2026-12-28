@@ -73,7 +73,7 @@ Votes Measure(const std::vector<Projection>& views, const Point& point,
     if (!(z > .15f && z < 100)) continue;
     float u = axis(0) * c.K[0] / z + c.K[2], w = axis(1) * c.K[4] / z + c.K[5];
     if (!(u >= .5f && w >= .5f && u < c.width - 1.5f && w < c.height - 1.5f)) continue;
-    int x = int(u + .5f), y = int(w + .5f);
+    int x = int(std::floor(u + .5f)), y = int(std::floor(w + .5f));
     float depth = m.depth.at<float>(y, x);
     if (!(depth > .15f && depth < 100.f)) continue;
     votes.conflicts += z < depth - (.025f * depth + .01f);
@@ -301,15 +301,16 @@ void Radii(std::vector<SeedPoint>& points, const SpatialIndex& tree, const std::
       auto& q = points[i];
       Vec p(q.point.xyz.data()), n(q.point.normal.data());
       const Nearest<3> near(tree, p, int(i));
-      float distances[3];
+      float distances[3]{};
       for (int j = 0; j < 3; ++j) {
         Vec d = Vec(all[near.ids[j]].xyz.data()) - p;
         Vec tangent = d - n * n.dot(d);
         distances[j] = std::sqrt(tangent.dot(tangent));
       }
-      std::sort(distances, distances + 3);
+      auto [lo, hi] = std::minmax(distances[0], distances[2]);
+      float median = std::clamp(distances[1], lo, hi);
       float edge = q.flat_flag ? kFlatVoxel : kDetailVoxel;
-      q.scale_t = std::clamp(.85f * distances[1], .5f * edge, 2.5f * edge);
+      q.scale_t = std::clamp(.85f * median, .5f * edge, 2.5f * edge);
     }
   });
 }

@@ -119,7 +119,7 @@ void PrepareNode(const RegisteredView& v, const SelectionOptions& o,
   d.view_id = v.view_id;
   auto& c = n.view.camera;
   auto& t = c.T_cw;
-  Vec offset{t[3], t[7], t[11]};
+  Vec offset(t[3], t[7], t[11]);
   n.rotation = {t[0], t[1], t[2], t[4], t[5], t[6], t[8], t[9], t[10]};
   n.center = n.rotation.t() * (-offset);
   n.axis = {t[8], t[9], t[10]};
