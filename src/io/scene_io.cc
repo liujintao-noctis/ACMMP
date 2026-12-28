@@ -107,10 +107,37 @@ Scene ReadViewPairs(const fs::path& path) {
   }
   return result;
 }
+Camera ReadCameraFile(const fs::path& path, uint32_t id) {
+  auto name = Id(id);
+  Camera c;
+  std::ifstream in(path / "cams" / (name + "_cam.txt"));
+  std::string token;
+  if (!(in >> token) || token != "extrinsic") throw std::runtime_error("missing extrinsic " + name);
+  for (auto& e : c.T_cw) in >> e;
+  if (!(in >> token) || token != "intrinsic") throw std::runtime_error("missing intrinsic " + name);
+  for (auto& e : c.intrinsic) in >> e;
+  double step, count;
+  if (!(in >> c.depth_min >> step >> count >> c.depth_max))
+    throw std::runtime_error("invalid depths " + name);
+  c.depth_min *= .6;
+  c.depth_max *= 1.2;
+  return c;
+}
+fs::path ImagePath(const fs::path& path, uint32_t id) {
+  auto name = Id(id);
+  auto file = path / "images" / (name + ".jpg");
+  if (!fs::exists(file)) file.replace_extension(".png");
+  return file;
+}
 SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_dir, int max_edge,
                      bool load_prior_normals) {
+  return LoadSelectedScene(path, ReadViewPairs(path / "pair.txt"), threads, priors_dir, max_edge,
+                           load_prior_normals);
+}
+SceneInput LoadSelectedScene(const fs::path& path, Scene views, int threads,
+                             const fs::path& priors_dir, int max_edge, bool load_prior_normals) {
   SceneInput result;
-  result.scene = ReadViewPairs(path / "pair.txt");
+  result.scene = std::move(views);
   int n = int(result.scene.views.size());
   result.pixels.resize(n);
   const bool load_priors = !priors_dir.empty();
@@ -127,21 +154,8 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
     auto& v = result.scene.views[i];
     auto name = Id(v.view_id);
     auto& c = v.camera;
-    std::ifstream in(path / "cams" / (name + "_cam.txt"));
-    std::string token;
-    if (!(in >> token) || token != "extrinsic")
-      throw std::runtime_error("missing extrinsic " + name);
-    for (auto& e : c.T_cw) in >> e;
-    if (!(in >> token) || token != "intrinsic")
-      throw std::runtime_error("missing intrinsic " + name);
-    for (auto& e : c.intrinsic) in >> e;
-    double step, count;
-    if (!(in >> c.depth_min >> step >> count >> c.depth_max))
-      throw std::runtime_error("invalid depths " + name);
-    c.depth_min *= .6;
-    c.depth_max *= 1.2;
-    auto file = path / "images" / (name + ".jpg");
-    if (!fs::exists(file)) file.replace_extension(".png");
+    c = ReadCameraFile(path, v.view_id);
+    auto file = ImagePath(path, v.view_id);
     auto& m = result.pixels[i];
     m = cv::imread(file.string(), cv::IMREAD_COLOR);
     if (m.empty()) throw std::runtime_error("failed to decode " + file.string());

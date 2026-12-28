@@ -60,6 +60,62 @@ class ViewSelection : public testing::Test {
   Status Prepare() { return PrepareScene(input, options, output, report); }
 };
 
+TEST_F(ViewSelection, SeedSelectionKeepsSmallTrainSetAndSparseIds) {
+  Shared(22);
+  for (auto& v : input.views) v.image = {};
+  ASSERT_TRUE(SelectSeedKeyframes(input, 0, output));
+  ASSERT_EQ(output.views.size(), 22u);
+  for (size_t i = 0; i < output.views.size(); ++i) {
+    EXPECT_EQ(output.views[i].view_id, input.views[i].view_id);
+    EXPECT_EQ(output.views[i].source_view_ids.size(), 8u);
+  }
+}
+
+TEST_F(ViewSelection, SeedBudgetIsDeterministicAndSpansTrajectory) {
+  Shared(80);
+  for (auto& v : input.views) v.camera.T_cw[3] *= .15;
+  ASSERT_TRUE(SelectSeedKeyframes(input, 0, output));
+  EXPECT_EQ(output.views.size(), 56u);
+  ASSERT_TRUE(SelectSeedKeyframes(input, 10, output));
+  ASSERT_EQ(output.views.size(), 10u);
+  EXPECT_EQ(output.views.front().view_id, input.views.front().view_id);
+  EXPECT_EQ(output.views.back().view_id, input.views.back().view_id);
+  std::set<uint32_t> selected;
+  for (const auto& v : output.views) EXPECT_TRUE(selected.insert(v.view_id).second);
+  Scene again;
+  input.observations.push_back(input.observations.front());
+  ASSERT_TRUE(SelectSeedKeyframes(input, 10, again));
+  ASSERT_EQ(output.views.size(), again.views.size());
+  for (size_t i = 0; i < output.views.size(); ++i) {
+    const auto& v = output.views[i];
+    EXPECT_EQ(v.view_id, again.views[i].view_id);
+    EXPECT_EQ(v.source_view_ids, again.views[i].source_view_ids);
+    for (auto id : v.source_view_ids) {
+      EXPECT_NE(id, v.view_id);
+      EXPECT_TRUE(selected.count(id));
+    }
+  }
+}
+
+TEST_F(ViewSelection, SeedRejectsBadBudgetsAndUnregisteredTracks) {
+  Shared(5);
+  for (int n : {-1, 1, 2, 6})
+    EXPECT_EQ(SelectSeedKeyframes(input, n, output).code, Error::kInvalidArgument);
+  ASSERT_TRUE(SelectSeedKeyframes(input, 3, output));
+  input.observations.back().view_id = 99;
+  EXPECT_EQ(SelectSeedKeyframes(input, 3, output).code, Error::kInvalidArgument);
+  EXPECT_TRUE(output.views.empty());
+}
+
+TEST_F(ViewSelection, SeedRequiresPositiveDepthAndParallax) {
+  Shared(4);
+  input.points.front().xyz[2] = -1;
+  EXPECT_EQ(SelectSeedKeyframes(input, 0, output).code, Error::kInvalidArgument);
+  input.points.front().xyz[2] = 3;
+  for (auto& v : input.views) v.camera.T_cw[3] = 0;
+  EXPECT_EQ(SelectSeedKeyframes(input, 0, output).code, Error::kInvalidArgument);
+}
+
 TEST_F(ViewSelection, UniqueFiniteObservationsAndStableIds) {
   Shared(11);
   input.observations.push_back(input.observations.front());

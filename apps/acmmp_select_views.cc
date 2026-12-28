@@ -8,6 +8,7 @@
 
 #include "acmmp/view_selection.h"
 #include "io/config_reader.h"
+#include "io/seed_cli.h"
 #include "runtime/thread_pool.h"
 
 namespace {
@@ -139,16 +140,49 @@ void WriteSelectionReport(const fs::path& dir, const SelectionReport& r, double 
         << "retained_tracks" << r.retained_tracks << "retained_ratio" << r.supported_track_ratio
         << "selection_ms" << elapsed;
 }
+#ifdef ACMMP_HAS_GS_SEED
+int SelectForPriors(int argc, char** argv) {
+  std::map<std::string, std::string> args;
+  for (int i = 1; i < argc; i += 2)
+    if (i + 1 >= argc || !*argv[i + 1] || !args.emplace(argv[i], argv[i + 1]).second)
+      throw std::invalid_argument(argv[i]);
+  auto take = [&](const char* key) {
+    auto arg = args.extract(key);
+    if (arg.empty()) throw std::invalid_argument(std::string("missing ") + key);
+    return arg.mapped();
+  };
+  if (take("--profile") != "gs-seed") throw std::invalid_argument("expected --profile gs-seed");
+  const auto input = take("--input"), output = take("--output");
+  const auto settings = seed::TakeSettings(args);
+  if (!args.empty()) throw std::invalid_argument(args.begin()->first);
+  auto data = seed::ReadTrainingSet(input, settings, 4);
+  seed::WritePriorScene(input, output, data);
+  std::cout << data.selected.views.size() << " keyframes from " << data.sparse.views.size()
+            << " training views\n";
+  return 0;
+}
+#endif
 }  // namespace
 int main(int argc, char** argv) {
-  if (argc != 3) {
+  if (argc < 3) {
     std::cout << "acmmp_select_views CONFIG REPORT_DIR < sparse_input.txt\n";
+#ifdef ACMMP_HAS_GS_SEED
+    std::cout << "acmmp_select_views --profile gs-seed --input DIR --output NEW_DIR "
+                 "[--gs-seed-keyframes N] [--gs-seed-sfm TXT_DIR] [--gs-seed-split JSON]\n"
+                 "Prepare keyframe pairs, image and camera links, and sparse.csv for priors.\n";
+#endif
     return argc == 2 && std::string(argv[1]) == "--help" ? 0 : 1;
   }
   try {
-    cv::setNumThreads(1);
+    // Avoid starting a TBB arena for the geometry-only seed selector.
+    cv::setNumThreads(argc == 3 ? 1 : 0);
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
+#ifdef ACMMP_HAS_GS_SEED
+    if (argc > 3) return SelectForPriors(argc, argv);
+#else
+    if (argc > 3) throw std::invalid_argument("expected CONFIG REPORT_DIR");
+#endif
     auto opts = LoadSelectionOptions(argv[1]);
     acmmp::SparseScene scene;
     std::vector<cv::Mat> images;
@@ -166,6 +200,9 @@ int main(int argc, char** argv) {
     }
     std::cout << report.selected_views << " views, " << report.sources.size() << " edges, " << ms
               << " ms\n";
+  } catch (const acmmp::Status& s) {
+    std::cerr << s.stage << " view=" << s.view_id << " " << s.message << "\n";
+    return 2;
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";
     return 1;

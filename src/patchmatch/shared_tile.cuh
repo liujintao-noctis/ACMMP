@@ -70,9 +70,9 @@ __device__ inline ReferenceTile LoadReferenceTile(cudaTextureObject_t ref, int c
   return {storage, nullptr, nullptr, origin, stride};
 }
 
-__device__ inline ReferenceTile LoadReferenceTileExt(cudaTextureObject_t ref, const float4* ext_meta,
-                                                     int width, int height, int color,
-                                                     float* storage) {
+__device__ inline ReferenceTile LoadReferenceTileExt(cudaTextureObject_t ref,
+                                                     const float4* ext_meta, int width, int height,
+                                                     int color, float* storage) {
   const int bx = blockDim.x, by = blockDim.y;
   const int2 origin = make_int2(bx * blockIdx.x, 2 * by * blockIdx.y);
   const int stride = bx + 2 * kGrayHalo;

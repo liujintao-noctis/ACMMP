@@ -271,8 +271,7 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
       if (em.x > 0.05f && em.z >= params.depth_min && em.z <= params.depth_max &&
           (!protect || em.y < 0.5f)) {
         const float var_ref = params.reference[center].w;
-        const float tex_weak =
-            fmaxf(0.0f, fminf(1.0f, 1.0f - var_ref / params.ext_low_tex_var));
+        const float tex_weak = fmaxf(0.0f, fminf(1.0f, 1.0f - var_ref / params.ext_low_tex_var));
         ext_alpha = params.ext_weight * em.x * tex_weak;
         ext_z = em.z;
         ext_plane = params.ext_prior[center];
@@ -336,10 +335,9 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
         if (positions[i] >= 0) {
           if (protect && !ImprovesDataCost(final_costs[i], cost_now)) continue;
           const float cand_z = DepthFromPlane(cameras[0], plane_hypotheses[positions[i]], p);
-          restricted_final_costs[i] =
-              expf(-final_costs[i] * final_costs[i] / beta) *
-              ExtPriorFactor(ext_alpha, ext_z, ext_plane, cand_z, plane_hypotheses[positions[i]],
-                             params);
+          restricted_final_costs[i] = expf(-final_costs[i] * final_costs[i] / beta) *
+                                      ExtPriorFactor(ext_alpha, ext_z, ext_plane, cand_z,
+                                                     plane_hypotheses[positions[i]], params);
         }
       }
       const int max_cost_idx = FindMaxCostIndex(restricted_final_costs, 8);
@@ -348,7 +346,8 @@ __device__ void PropagateAndRefine(const cudaTextureObject_t* images,
           ExtPriorFactor(ext_alpha, ext_z, ext_plane, depth_now, plane_hypotheses[center], params);
       restricted_cost = restricted_cost_now;
       if (positions[max_cost_idx] >= 0) {
-        float depth_before = DepthFromPlane(cameras[0], plane_hypotheses[positions[max_cost_idx]], p);
+        float depth_before =
+            DepthFromPlane(cameras[0], plane_hypotheses[positions[max_cost_idx]], p);
         if (depth_before >= params.depth_min && depth_before <= params.depth_max &&
             restricted_final_costs[max_cost_idx] > restricted_cost_now) {
           depth_now = depth_before;

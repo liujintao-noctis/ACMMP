@@ -44,10 +44,9 @@ void CheckCamera(const Camera& c) {
   if (!c.width || !c.height || c.width > INT32_MAX || c.height > INT32_MAX ||
       (uint64_t(c.width) + 2) * (uint64_t(c.height) + 2) > INT32_MAX ||
       !std::all_of(k.begin(), k.end(), finite) || !std::all_of(t.begin(), t.end(), finite) ||
-      !(k[0] > 0 && k[4] > 0 && finite(1 / k[0]) && finite(1 / k[4])) ||
-      k[1] != 0 || k[3] != 0 || k[6] != 0 || k[7] != 0 || k[8] != 1 ||
-      cv::norm(r * r.t() - cv::Matx33d::eye()) > 1.e-4 || cv::determinant(r) < 0 || t[12] ||
-      t[13] || t[14] || t[15] != 1)
+      !(k[0] > 0 && k[4] > 0 && finite(1 / k[0]) && finite(1 / k[4])) || k[1] != 0 || k[3] != 0 ||
+      k[6] != 0 || k[7] != 0 || k[8] != 1 || cv::norm(r * r.t() - cv::Matx33d::eye()) > 1.e-4 ||
+      cv::determinant(r) < 0 || t[12] || t[13] || t[14] || t[15] != 1)
     throw std::invalid_argument("invalid pinhole camera or T_cw");
 }
 
@@ -383,6 +382,19 @@ DepthRefineStats RefineDepth(DepthMap& map, const cv::Mat& edge, const cv::Mat& 
     }
   }
   return stats;
+}
+
+std::vector<DepthMap> ReadDenseMaps(const fs::path& input) {
+  std::vector<DepthMap> maps;
+  for (const auto& view : ReadCameras(input, {}).views) {
+    auto& map = maps.emplace_back();
+    map.view_id = view.view_id;
+    map.camera = view.camera;
+    const auto dir = input / ("2333_" + ViewName(view.view_id));
+    ReadMap(dir / "depths_geom.dmb", map.camera, 1, map.depth);
+    ReadMap(dir / "normals.dmb", map.camera, 3, map.normal);
+  }
+  return maps;
 }
 
 DepthRefineStats RefineDepthDirectory(const fs::path& input, const fs::path& output,

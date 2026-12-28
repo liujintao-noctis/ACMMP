@@ -1350,13 +1350,13 @@ void FuseIndependent(const std::vector<Frame>& frames, const std::vector<Maps>& 
 }  // namespace
 FusionStripPlan PlanFusionStrip(const Options& o, int width, int height, size_t sources) {
   const auto& f = o.fusion;
-  const bool refine = o.fusion_mode == 1 &&
-                      (f.joint_consistency || f.subpixel_match || f.robust_3d_fusion ||
-                       f.max_plane_dist_ratio > 0.f || f.max_plane_dist_m > 0.f);
+  const bool refine =
+      o.fusion_mode == 1 && (f.joint_consistency || f.subpixel_match || f.robust_3d_fusion ||
+                             f.max_plane_dist_ratio > 0.f || f.max_plane_dist_m > 0.f);
   if (width <= 0 || height <= 0 || !sources || (o.fusion_mode == 1 && f.decouple_support_dedup))
     return {0, 0, false};
-  const size_t per_pixel = refine ? (sources + 1) * sizeof(Observation) + sizeof(StripEstimate)
-                                  : sources * sizeof(int);
+  const size_t per_pixel =
+      refine ? (sources + 1) * sizeof(Observation) + sizeof(StripEstimate) : sources * sizeof(int);
   const size_t row_bytes = size_t(width) * per_pixel;
   const int rows =
       std::min(height, refine ? int(std::clamp<size_t>((16u << 20) / row_bytes, 1, 32)) : 32);
@@ -1387,6 +1387,15 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
     stats.points += batch.size();
     batch.clear();
   };
+  auto finish = [&] {
+    flush();
+    if (auto* consumer = dynamic_cast<FusedMapsSink*>(&sink)) {
+      Cancelled(cancel);
+      const auto start = Clock::now();
+      consumer->OnFused(frames, maps, pool);
+      stats.output_ms += Ms(start);
+    }
+  };
   const bool weighted = o.fusion_mode == 1;
   const auto& options = o.fusion;
   if (maps.size() != frames.size() || refs.size() != frames.size())
@@ -1415,7 +1424,7 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
                       batch.push_back(point);
                       if (batch.size() == 65536) flush();
                     });
-    flush();
+    finish();
     return;
   }
   Occupancy used;
@@ -1438,8 +1447,8 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
     });
   }
   auto run = [&](FusionStage pass) {
-    FusionPass fusion{frames, maps, cam_centers, o, pass, accuracy, measured, &used,
-                      conflict_limits.data()};
+    FusionPass fusion{frames,   maps,  cam_centers,           o, pass, accuracy,
+                      measured, &used, conflict_limits.data()};
     const uint8_t stage = uint8_t(pass);
     for (size_t i = 0; i < frames.size(); ++i) {
       auto& f = frames[i];
@@ -1611,6 +1620,6 @@ void FuseDepthMaps(const std::vector<Frame>& frames, const std::vector<Maps>& ma
   if (weighted && options.weak_tex_max_rel_depth_error > o.max_relative_depth_error)
     run(FusionStage::kWeak);
   if (weighted && options.prior_completion) run(FusionStage::kPrior);
-  flush();
+  finish();
 }
 }  // namespace acmmp::detail

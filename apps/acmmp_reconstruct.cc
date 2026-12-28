@@ -3,14 +3,73 @@
 #include <map>
 #include <thread>
 
+#include "io/seed_cli.h"
 #include "patchmatch/apd_config.h"
+
+#ifdef ACMMP_HAS_GS_SEED
+namespace {
+using namespace acmmp;
+namespace fs = std::filesystem;
+
+int RunSeed(const fs::path& input, const fs::path& output, const fs::path& priors,
+            const seed::Settings& settings, Options options, PerformanceOptions performance,
+            const AccuracyOptions& accuracy, bool default_size, int threads) {
+  if (output.empty() || fs::exists(fs::symlink_status(output)))
+    throw std::invalid_argument("gs-seed needs a new output directory");
+  const auto start = detail::Clock::now();
+  auto training = seed::ReadTrainingSet(input, settings, threads);
+  if (default_size) options.max_image_size = training.sparse.views.size() <= 60 ? 1600 : 960;
+  if (!options.max_image_size) {
+    for (const auto& v : training.selected.views)
+      options.max_image_size =
+          std::max(options.max_image_size, int(std::max(v.camera.width, v.camera.height)));
+  }
+  options.save_intermediate = false;
+  options.save_triangulation = false;
+  performance.depth_metadata_only = true;
+  // Internal memory-budget spills are unlinked immediately. Keep them on the
+  // destination volume, and never ask the dense writer to materialize maps.
+  const auto parent = fs::absolute(output).parent_path();
+  fs::create_directories(parent);
+  options.scratch_directory = parent.string();
+  const double select_ms = detail::Ms(start);
+  const bool fusion_priors = io::UseFusionPriors(options, accuracy, priors);
+  auto data =
+      io::LoadSelectedScene(input, training.selected, threads, priors, options.max_image_size);
+  if (fusion_priors) io::AttachFusionPriors(data.scene, options);
+  Reconstructor engine;
+  detail::Check(engine.Initialize(options, performance, accuracy));
+  Statistics stats;
+  seed::SeedSink sink(training);
+  const auto status = engine.Reconstruct(data.scene, sink, stats);
+  if (!status) {
+    std::cerr << status.stage << " view=" << status.view_id << " error=" << int(status.code) << " "
+              << status.message << "\n";
+    return 2;
+  }
+  auto write_start = detail::Clock::now();
+  seed::WriteBundle(output, training, options.max_image_size, sink.cloud);
+  const auto write_ms = detail::Ms(write_start);
+  std::cout << "gs-seed training=" << training.sparse.views.size()
+            << " keyframes=" << training.selected.views.size() << " raw=" << stats.points
+            << " seeds=" << sink.cloud.seeds.size() << " fallback=" << sink.cloud.fallback.size()
+            << " select_ms=" << select_ms << " engine_ms=" << stats.total_ms
+            << " fusion_ms=" << stats.fusion_ms << " output_ms=" << stats.output_ms
+            << " write_ms=" << write_ms << " scratch_bytes=" << stats.scratch_bytes
+            << " total_ms=" << detail::Ms(start) << "\n";
+  return 0;
+}
+}  // namespace
+#endif
+
 int main(int argc, char** argv) {
   using namespace acmmp;
   try {
     if (argc == 1 || std::string(argv[1]) == "--help") {
       std::cout
           << "acmmp_reconstruct --input DIR --output NEW_DIR [--config YAML] [--cpu-threads "
-             "N] [--gpu-streams N] [--gpu-memory-mb N] [--host-memory-mb N] [--profile FILE] "
+             "N] [--gpu-streams N] [--gpu-memory-mb N] [--host-memory-mb N] [--profile "
+             "dense|gs-seed|FILE] [--profile-file FILE] "
              "[--max-size N] "
              "[--device N] [--save-cost 0|1] [--priors DIR] [--fusion-mode 0|1] "
              "[--edge-aware-prior 0|1] [--low-light-clahe 0|1] [--use-external-prior 0|1] "
@@ -27,6 +86,17 @@ int main(int argc, char** argv) {
              "Prior protection defaults on for 9/13-tap APD and off otherwise.\n"
              "--max-size 0 keeps native resolution. Use 2..65535 to cap the long edge. "
              "At most four pyramid levels.\n";
+      std::cout << "Default profile: dense. --profile FILE still selects a runtime tuning file.\n"
+                   "Use --profile-file FILE with either profile or for reserved filenames.\n";
+#ifdef ACMMP_HAS_GS_SEED
+      std::cout
+          << "gs-seed: [--gs-seed-keyframes N] [--gs-seed-sfm TXT_DIR] "
+             "[--gs-seed-split JSON]\n"
+             "Train-only COLMAP text in sparse/0, optional split.json. Select 56 frames "
+             "at 960 px, or keep up to 60 at 1600 px. Outputs a v1 bundle without DMB maps.\n";
+#else
+      std::cout << "gs-seed is disabled in this build.\n";
+#endif
       return argc == 1 ? 1 : 0;
     }
     std::map<std::string, std::string> args;
@@ -54,11 +124,24 @@ int main(int argc, char** argv) {
     flags.save_cost = legacy;
     std::filesystem::path priors_dir;
     if (args.count("--priors")) priors_dir = get("--priors");
-    if (args.count("--config")) {
+    const auto profile = args.count("--profile") ? get("--profile") : "dense";
+    const auto mode =
+        profile == "gs-seed" ? ReconstructionProfile::kGsSeed : ReconstructionProfile::kDense;
+    const bool tuning = mode == ReconstructionProfile::kDense && profile != "dense";
+    if (mode == ReconstructionProfile::kGsSeed) {
+#ifndef ACMMP_HAS_GS_SEED
+      throw std::invalid_argument("rebuild with ACMMP_ENABLE_GS_SEED=ON");
+#else
+      if (args.count("--save-cost") && io::ParseFlag(args.at("--save-cost")))
+        throw std::invalid_argument("gs-seed does not save cost maps");
+#endif
+    }
+    const bool config = args.count("--config") != 0;
+    if (config) {
       auto path = get("--config");
       if (path.empty()) throw std::invalid_argument("empty --config");
       io::LoadPatchMatchConfig(path, options, flags, performance, accuracy);
-    } else if (!priors_dir.empty()) {
+    } else if (!priors_dir.empty() || mode == ReconstructionProfile::kGsSeed) {
       io::LoadPatchMatchConfig({}, options, flags, performance, accuracy);
     }
     auto num = [&](const char* key, int& x) {
@@ -69,8 +152,18 @@ int main(int argc, char** argv) {
     num("--gpu-memory-mb", options.gpu_memory_budget_mb);
     num("--host-memory-mb", options.host_memory_budget_mb);
     num("--device", options.device_id);
+#ifdef ACMMP_HAS_GS_SEED
+    const bool default_size = !config && !args.count("--max-size");
+    seed::Settings settings;
+    if (mode == ReconstructionProfile::kGsSeed) settings = seed::TakeSettings(args);
+#endif
     num("--max-size", options.max_image_size);
-    if (args.count("--profile")) options.profile_path = get("--profile");
+    if (tuning) options.profile_path = profile;
+    if (args.count("--profile-file")) {
+      if (tuning) throw std::invalid_argument("duplicate runtime profile");
+      options.profile_path = get("--profile-file");
+      if (options.profile_path.empty()) throw std::invalid_argument("empty --profile-file");
+    }
     if (args.count("--save-cost")) flags.save_cost = io::ParseFlag(get("--save-cost"));
     num("--fusion-mode", options.fusion_mode);
     if (args.count("--edge-aware-prior"))
@@ -83,8 +176,7 @@ int main(int argc, char** argv) {
       options.external_prior_edge_mask = io::ParseFlag(get("--ext-edge-mask"));
     if (args.count("--ext-completion"))
       options.external_prior_completion = io::ParseFlag(get("--ext-completion"));
-    if (args.count("--ext-apd"))
-      options.external_prior_apd = io::ParseFlag(get("--ext-apd"));
+    if (args.count("--ext-apd")) options.external_prior_apd = io::ParseFlag(get("--ext-apd"));
     num("--apd-taps", options.apd_taps);
     num("--apd-num-anchors", options.apd_num_anchors);
     num("--apd-max-radius", options.apd_max_radius);
@@ -116,13 +208,17 @@ int main(int argc, char** argv) {
     cv::setNumThreads(0);
     detail::ValidateOptions(options);
     detail::ValidateAccuracyOptions(options, accuracy);
-    const bool fusion_priors = io::UseFusionPriors(options, accuracy, priors_dir);
-    auto data = io::LoadScene(
-        input,
+    const int threads =
         options.cpu_threads
             ? std::min(options.cpu_threads, int(std::max(1u, std::thread::hardware_concurrency())))
-            : 4,
-        priors_dir, options.max_image_size);
+            : 4;
+#ifdef ACMMP_HAS_GS_SEED
+    if (mode == ReconstructionProfile::kGsSeed)
+      return RunSeed(input, output, priors_dir, settings, options, performance, accuracy,
+                     default_size, threads);
+#endif
+    const bool fusion_priors = io::UseFusionPriors(options, accuracy, priors_dir);
+    auto data = io::LoadScene(input, threads, priors_dir, options.max_image_size);
     if (fusion_priors) io::AttachFusionPriors(data.scene, options);
     Reconstructor engine;
     Status status = engine.Initialize(options, performance, accuracy);

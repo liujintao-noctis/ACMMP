@@ -119,7 +119,7 @@ void PrepareNode(const RegisteredView& v, const SelectionOptions& o,
   d.view_id = v.view_id;
   auto& c = n.view.camera;
   auto& t = c.T_cw;
-  Vec offset{t[3], t[7], t[11]};
+  Vec offset(t[3], t[7], t[11]);
   n.rotation = {t[0], t[1], t[2], t[4], t[5], t[6], t[8], t[9], t[10]};
   n.center = n.rotation.t() * (-offset);
   n.axis = {t[8], t[9], t[10]};
@@ -746,5 +746,171 @@ void detail::SelectViews(const SparseScene& input, const SelectionOptions& optio
   report.selected_views = prepared.views.size();
   report.supported_tracks = result.count;
   output = std::move(prepared);
+}
+
+namespace {
+// One observed landmark votes once per camera, even if its track has multiple
+// features in the same image. Store only pairs that actually share a landmark.
+struct SeedPair {
+  int shared = 0;
+  double score = 0;
+};
+struct SeedView {
+  Vec center, axis;
+  std::vector<int> tracks;
+  std::map<int, SeedPair> pairs;
+  double quality = 0;
+  double nearest = std::numeric_limits<double>::infinity();
+  bool selected = false;
+};
+
+double SeedMedian(std::vector<double>& values) {
+  std::sort(values.begin(), values.end());
+  return Quantile(values, .5);
+}
+
+double SeedPoseDistance(const SeedView& a, const SeedView& b, double scale) {
+  const auto degrees = kDegrees * std::acos(std::clamp(a.axis.dot(b.axis), -1., 1.));
+  return std::hypot(cv::norm(a.center - b.center) / scale, degrees / 25.);
+}
+
+std::vector<SeedView> SeedGraph(const SparseScene& scene) {
+  std::vector<SeedView> views(scene.views.size());
+  std::unordered_map<uint32_t, int> cameras;
+  std::unordered_map<uint64_t, int> points;
+  for (int i = 0; i < int(views.size()); ++i) {
+    const auto& v = scene.views[i];
+    if (!cameras.emplace(v.view_id, i).second) Reject("duplicate seed view", v.view_id);
+    detail::ValidateCamera(v.camera, v.view_id, true);
+    const auto& t = v.camera.T_cw;
+    cv::Matx33d r(t[0], t[1], t[2], t[4], t[5], t[6], t[8], t[9], t[10]);
+    views[i].center = -r.t() * Vec(t[3], t[7], t[11]);
+    views[i].axis = Vec(t[8], t[9], t[10]);
+  }
+  std::vector<std::vector<int>> tracks(scene.points.size());
+  for (int i = 0; i < int(tracks.size()); ++i)
+    if (!points.emplace(scene.points[i].point_id, i).second) Reject("duplicate seed point");
+  for (const auto& obs : scene.observations) {
+    auto camera = cameras.find(obs.view_id);
+    auto point = points.find(obs.point_id);
+    if (camera == cameras.end() || point == points.end() || !std::isfinite(obs.u) ||
+        !std::isfinite(obs.v))
+      Reject("invalid seed track observation", obs.view_id);
+    tracks[point->second].push_back(camera->second);
+  }
+  for (int p = 0; p < int(tracks.size()); ++p) {
+    auto& ids = tracks[p];
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (ids.size() < 2) Reject("sparse track needs two distinct training views");
+    const Vec xyz(scene.points[p].xyz.data());
+    std::vector<Vec> rays;
+    for (int i : ids) {
+      Vec ray = xyz - views[i].center;
+      if (!(views[i].axis.dot(ray) > 0) || !std::isfinite(cv::norm(ray)))
+        Reject("invalid or behind-camera seed landmark", scene.views[i].view_id);
+      views[i].tracks.push_back(p);
+      ray /= cv::norm(ray);
+      for (size_t k = 0; k < rays.size(); ++k) {
+        int j = ids[k];
+        double angle = kDegrees * std::acos(std::clamp(ray.dot(rays[k]), -1., 1.));
+        double wide = std::max(0., angle - 28.) / 21.;
+        double score = angle < 1.e-5 ? 0. : std::min(angle / 5., 1.) * std::exp(-wide * wide);
+        auto& pair = views[i].pairs[j];
+        ++pair.shared;
+        pair.score += score;
+        views[j].pairs[i] = pair;
+      }
+      rays.push_back(ray);
+    }
+  }
+  return views;
+}
+}  // namespace
+
+Scene detail::SelectSeedSubset(const SparseScene& input, int budget) {
+  if (input.views.size() < 3 || input.views.size() > 65535 || input.points.empty() ||
+      input.points.size() >= INT32_MAX)
+    Reject("seed selection needs 3..65535 cameras and sparse tracks");
+  const int n = int(input.views.size());
+  if (!budget) budget = n <= 60 ? n : 56;
+  if (budget < 3 || budget > n) Reject("seed keyframe count outside [3, training views]");
+  auto views = SeedGraph(input);
+  std::vector<double> ranges, scores;
+  for (auto& v : views) {
+    if (v.tracks.empty()) Reject("seed view has no tracks");
+    std::vector<double> d;
+    for (int p : v.tracks) d.push_back(cv::norm(v.center - Vec(input.points[p].xyz.data())));
+    ranges.push_back(SeedMedian(d));
+    d.clear();
+    for (const auto& pair : v.pairs) d.push_back(pair.second.score);
+    std::sort(d.begin(), d.end(), std::greater<double>());
+    d.resize(4);
+    v.quality = std::accumulate(d.begin(), d.end(), 0.);
+    scores.push_back(v.quality);
+  }
+  const double scale = std::max(.25, SeedMedian(ranges) * .22);
+  const double typical = std::max(1.e-12, SeedMedian(scores));
+  int next = 0;
+  double best = -1;
+  for (int i = 0; i < n; ++i) {
+    auto& v = views[i];
+    v.quality = std::sqrt(std::clamp(v.quality / typical, .12, 2.));
+    double total = 0;
+    for (const auto& other : views) total += SeedPoseDistance(v, other, scale);
+    double value = v.quality / (1. + total / n);
+    if (value > best) {
+      best = value;
+      next = i;
+    }
+  }
+  // Farthest-first pose coverage with a bonus for the second and third
+  // observations of a track. Strict comparisons break ties in input order.
+  std::vector<int> seen(input.points.size());
+  for (int k = 0; k < budget; ++k) {
+    auto& chosen = views[next];
+    chosen.selected = true;
+    for (int p : chosen.tracks) ++seen[p];
+    if (k + 1 == budget) break;
+    int last = next;
+    best = -1;
+    for (int i = 0; i < n; ++i) {
+      auto& v = views[i];
+      if (v.selected) continue;
+      auto pair = v.pairs.find(last);
+      double overlap =
+          pair == v.pairs.end()
+              ? 0.
+              : pair->second.shared / std::sqrt(double(v.tracks.size()) * chosen.tracks.size());
+      double pose = SeedPoseDistance(v, chosen, scale);
+      v.nearest = std::min(v.nearest, .74 * std::min(pose, 4.) + .26 * (1. - overlap));
+      constexpr double weight[] = {.35, 1., .9, .4, .1, 0.};
+      double gain = 0;
+      for (int p : v.tracks) gain += weight[std::min(5, seen[p])];
+      double value =
+          v.nearest * (.8 + .2 * v.quality) + .12 * gain / v.tracks.size() + .065 * v.quality;
+      if (value > best) {
+        next = i;
+        best = value;
+      }
+    }
+  }
+  Scene output;
+  for (int i = 0; i < n; ++i) {
+    if (!views[i].selected) continue;
+    const auto& v = input.views[i];
+    std::vector<std::pair<double, int>> ranked;
+    for (const auto& [j, pair] : views[i].pairs)
+      if (views[j].selected && pair.score > 0) ranked.emplace_back(-pair.score, j);
+    if (ranked.size() < 2) Reject("insufficient selected parallax neighbours", v.view_id);
+    std::sort(ranked.begin(), ranked.end());
+    auto& out = output.views.emplace_back();
+    out.view_id = v.view_id;
+    out.camera = v.camera;
+    out.image = v.image;
+    for (size_t j = 0; j < std::min<size_t>(8, ranked.size()); ++j)
+      out.source_view_ids.push_back(input.views[ranked[j].second].view_id);
+  }
+  return output;
 }
 }  // namespace acmmp

@@ -1,12 +1,16 @@
 """Write a new, standalone ACMMP scene. K uses integer pixel centers."""
 import json
+import os
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 
-def write_scene(output, views, neighbors, long_edge=0, max_d=192, interval_scale=1., scores=None):
+def write_scene(output, views, neighbors, long_edge=0, max_d=192, interval_scale=1., scores=None,
+                *, link_images=False):
+    if link_images and long_edge:
+        raise ValueError("image links require native resolution")
     folder = Path(output)
     folder.mkdir(parents=True, exist_ok=False)
     (folder / 'cams').mkdir()
@@ -27,7 +31,15 @@ def write_scene(output, views, neighbors, long_edge=0, max_d=192, interval_scale
                 k[:2, 2] += .5
                 k[:2] *= np.array([nw / w, nh / h])[:, None]
                 k[:2, 2] -= .5
-            if not cv2.imwrite(str(folder / 'images' / f'{i:08}.jpg'), image):
+            name = path.name
+            if link_images:
+                suffix = path.suffix.lower()
+                if suffix not in ('.jpg', '.jpeg', '.png'):
+                    raise ValueError('seed images must be JPEG or PNG')
+                name = f"{i:08}" + ('.png' if suffix == '.png' else '.jpg')
+                target = folder / 'images' / name
+                target.symlink_to(os.path.relpath(path.resolve(strict=True), target.parent.resolve()))
+            elif not cv2.imwrite(str(folder / 'images' / f'{i:08}.jpg'), image):
                 raise IOError(path)
             with (folder / 'cams' / f'{i:08}_cam.txt').open('w') as f:
                 print('extrinsic', file=f)
@@ -42,7 +54,7 @@ def write_scene(output, views, neighbors, long_edge=0, max_d=192, interval_scale
             values = scores[i] if scores is not None else [1] * len(sources)
             print(len(sources), *(f'{j} {value:.14g}' for j, value in
                                   zip(sources, values, strict=True)), file=pairs)
-            manifest.append(dict(id=i, name=path.name, T_cw=pose.tolist(), K=k.tolist(),
+            manifest.append(dict(id=i, name=name, T_cw=pose.tolist(), K=k.tolist(),
                                  depth=[lo, hi], sources=list(map(int, sources))))
             if scores is not None:
                 manifest[-1]['source_scores'] = values

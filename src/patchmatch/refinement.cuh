@@ -27,14 +27,15 @@ __device__ float LocalDepthRadius(const Lens* cameras, int2 p, float depth,
 }
 
 __device__ __forceinline__ float ExtPriorFactor(float alpha, float ext_z, float4 ext_plane,
-                                                  float cand_z, float4 cand_plane,
-                                                  const PatchMatchParams& params) {
+                                                float cand_z, float4 cand_plane,
+                                                const PatchMatchParams& params) {
   const float sigma_d = fmaxf(1e-4f, params.ext_depth_sigma_rel * ext_z);
   const float sigma_a = params.ext_angle_sigma_rad;
   const float dz = cand_z - ext_z;
   const float angle_cos = Vec3DotVec3(ext_plane, cand_plane);
   const float angle = acosf(fminf(1.f, fmaxf(-1.f, angle_cos)));
-  const float g = expf(-0.5f * ((dz * dz) / (sigma_d * sigma_d) + (angle * angle) / (sigma_a * sigma_a)));
+  const float g =
+      expf(-0.5f * ((dz * dz) / (sigma_d * sigma_d) + (angle * angle) / (sigma_a * sigma_a)));
   return (1.f - alpha) + alpha * (0.25f + 0.75f * g);
 }
 
@@ -119,8 +120,8 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
   // the incumbent use the same sampled sources, multiplicities and normalization.
   const int num_planes = use_ext ? 6 : 5;
   float depths[6] = {depth_rand, *depth, depth_rand, *depth, depth_perturbed, ext_z};
-  float4 normals[6] = {*plane_hypothesis, plane_hypothesis_rand, plane_hypothesis_rand,
-                       plane_hypothesis_perturbed, *plane_hypothesis, ext_plane};
+  float4 normals[6] = {*plane_hypothesis,          plane_hypothesis_rand, plane_hypothesis_rand,
+                       plane_hypothesis_perturbed, *plane_hypothesis,     ext_plane};
 
   for (int i = 0; i < num_planes; ++i) {
     float4 temp_plane_hypothesis = normals[i];

@@ -124,12 +124,20 @@ void ValidateCameraAndImage(const Camera& c, const ImageView& im, uint32_t view_
       !c.height || uint64_t(c.width) * c.height > INT32_MAX / 4 ||
       im.stride < uint64_t(c.width) * channels)
     fail("invalid image buffer or dimensions");
+  ValidateCamera(c, view_id, derive_depth);
+}
+void ValidateCamera(const Camera& c, uint32_t view_id, bool derive_depth) {
+  auto fail = [&](const char* msg) {
+    throw Status{Error::kInvalidArgument, msg, "validate", view_id};
+  };
+  if (!c.width || !c.height || uint64_t(c.width) * c.height > INT32_MAX / 4)
+    fail("invalid camera dimensions");
   const auto& k = c.intrinsic;
   for (auto x : k)
     if (!std::isfinite(float(x))) fail("invalid K");
   if (!(float(k[0]) > 0 && float(k[4]) > 0 && std::isfinite(1.f / float(k[0])) &&
-        std::isfinite(1.f / float(k[4])) &&
-        k[1] == 0 && k[3] == 0 && k[6] == 0 && k[7] == 0 && k[8] == 1 &&
+        std::isfinite(1.f / float(k[4])) && k[1] == 0 && k[3] == 0 && k[6] == 0 && k[7] == 0 &&
+        k[8] == 1 &&
         ((derive_depth && c.depth_min == 0 && c.depth_max == 0) ||
          (float(c.depth_min) > 0 && float(c.depth_max) > float(c.depth_min) &&
           std::isfinite(float(c.depth_max))))))

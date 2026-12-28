@@ -242,6 +242,15 @@ struct Point {
   std::array<float, 3> xyz, normal;
   std::array<uint8_t, 3> rgb;
 };
+// Seed export is opt-in. Keep the SDK Point and Options layouts intact.
+enum class ReconstructionProfile { kDense, kGsSeed };
+struct SeedPoint {
+  Point point;
+  float scale_t = 0;
+  uint8_t flat_flag = 0;
+  uint16_t support_views = 0;
+  float confidence = 0;
+};
 struct DepthMap {
   uint32_t view_id = 0;
   Camera camera;

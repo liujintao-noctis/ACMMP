@@ -24,6 +24,9 @@ struct DepthRefineStats {
 DepthRefineStats RefineDepth(DepthMap& map, const cv::Mat& edge, const cv::Mat& gray,
                              const DepthRefineOptions& options = {});
 
+// Load the exact pose, depth and world normal arrays of a completed dense run.
+std::vector<DepthMap> ReadDenseMaps(const std::filesystem::path& input);
+
 // Write a new replay directory. Scene provides texture and, for older caches without
 // views.csv, camera calibration. Priors contains the optional <view_id>_edge.png files.
 DepthRefineStats RefineDepthDirectory(const std::filesystem::path& input,

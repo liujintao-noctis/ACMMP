@@ -95,4 +95,9 @@ struct SelectionReport {
 // A supported track appears in a reference and at least two of its selected sources.
 Status PrepareScene(const SparseScene& input, const SelectionOptions& options, Scene& output,
                     SelectionReport& report);
+
+// CPU-only geometric selection for rectified, train-only scenes. Does not read pixels.
+// A zero budget keeps up to 60 views or selects 56 from a longer sequence.
+// Output preserves input IDs, order, camera metadata and borrowed image lifetimes.
+Status SelectSeedKeyframes(const SparseScene& input, int budget, Scene& output);
 }  // namespace acmmp
