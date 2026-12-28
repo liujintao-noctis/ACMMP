@@ -10,8 +10,32 @@ from colmap_reader import read_model
 from scene import write_scene
 
 
+def write_seed_tracks(dest, cameras, ordered, points):
+    """Keep both sides of a train-only model for the native association audit."""
+    folder = dest / 'sparse' / '0'
+    folder.mkdir(parents=True)
+    names = json.loads((dest / 'scene.json').read_text())
+    with (folder / 'cameras.txt').open('x') as out:
+        for c in cameras.values():
+            print(c.id, c.model, c.width, c.height, *c.params, file=out)
+    with (folder / 'images.txt').open('x') as out:
+        for image, row in zip(ordered, names, strict=True):
+            print(image.id, *image.qvec, *image.tvec, image.camera_id, row['name'], file=out)
+            pairs = zip(image.xys, image.point3D_ids, strict=True)
+            print(' '.join(f'{x} {y} {int(pid)}' for (x, y), pid in pairs), file=out)
+    with (folder / 'points3D.txt').open('x') as out:
+        for point in points.values():
+            tracks = zip(point.image_ids, point.point2D_idxs, strict=True)
+            print(point.id, *point.xyz, *point.rgb, point.error,
+                  *(value for pair in tracks for value in pair), file=out)
+
+
 def convert(images, files, dest, ext='.bin', selection=None, split=None, limit=0, count=6, edge=0, max_d=192, interval_scale=1.,
-            config=None, timestamps=None, selector=None):
+            config=None, timestamps=None, selector=None, profile='dense'):
+    if profile not in ('dense', 'gs-seed'):
+        raise ValueError('unknown conversion profile')
+    if profile == 'gs-seed' and any((selection, split, limit, edge, config, timestamps, selector)):
+        raise ValueError('gs-seed requires a complete train-only model at native resolution')
     if config and (selection or limit):
         raise ValueError("use frame_selection in the config instead of --limit or --selection")
     if not config and (timestamps or selector):
@@ -57,6 +81,13 @@ def convert(images, files, dest, ext='.bin', selection=None, split=None, limit=0
             continue
         lo, hi = z[int(len(z)*.01)]*.75*.6, z[int(len(z)*.99)]*1.25*1.2
         views.append((images / p.name, k, pose, lo, hi))
+    if profile == 'gs-seed':
+        # Pair generation is owned by the C++ seed selector. The reference list
+        # still identifies the complete set of training views in image order.
+        write_scene(dest, views, [[] for _ in views], max_d=max_d,
+                    interval_scale=interval_scale, link_images=True)
+        write_seed_tracks(Path(dest), cameras, ordered, points)
+        return
     if config:
         import tempfile
         from sparse_selection import select_views
@@ -101,6 +132,8 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('root', type=Path)
     p.add_argument('output', type=Path)
+    p.add_argument('--profile', choices=('dense', 'gs-seed'), default='dense',
+                   help='gs-seed links native RGB and retains all train-only sparse tracks')
     p.add_argument('--config', type=Path, help='SDK frame_selection and view_matching YAML')
     p.add_argument('--timestamps', type=Path, help='optional CSV with name,timestamp_us')
     p.add_argument('--selector', type=Path, help='acmmp_select_views executable')
@@ -110,6 +143,8 @@ if __name__ == '__main__':
     p.add_argument('--edge', type=int, default=0)
     p.add_argument('--sources', type=int, help='legacy source count (default 6)')
     args = p.parse_args()
+    if args.profile == 'gs-seed' and args.sources is not None:
+        p.error('gs-seed computes source lists at reconstruction time')
     if args.sources is not None and (args.config or args.selection):
         p.error("set max_source_views in the config or supply the selection directly")
     if args.sources is not None and not 2 <= args.sources <= 32:
@@ -117,4 +152,5 @@ if __name__ == '__main__':
     files = [args.root/'sparse/0'/name for name in ('cameras.bin', 'images.bin', 'points3D.bin')]
     convert(args.root/'images', files, args.output, selection=args.selection, split=args.split,
             limit=args.limit, count=args.sources or 6, edge=args.edge, config=args.config,
-            timestamps=args.timestamps, selector=args.selector)
+            timestamps=args.timestamps, selector=args.selector,
+            profile=args.profile)

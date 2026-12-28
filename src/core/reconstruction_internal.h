@@ -42,6 +42,8 @@ struct DepthMapStore {
   DepthMapStore(const std::vector<Frame>&, const std::string& scratch, Statistics&);
 };
 void SelectViews(const SparseScene&, const SelectionOptions&, Scene&, SelectionReport&);
+Scene SelectSeedSubset(const SparseScene&, int budget);
+void ValidateCamera(const Camera&, uint32_t view_id, bool derive_depth = false);
 void ValidateCameraAndImage(const Camera&, const ImageView&, uint32_t view_id,
                             bool derive_depth = false);
 Neighbors ValidateScene(const Scene&, const Options&);
@@ -71,6 +73,11 @@ struct JointScoreSample {
 struct ReportingSink : ResultSink {
   ApdStatistics apd;
   JointScoreSample sample;
+};
+// Optional CLI sink. The final depth store can be memory mapped, so references
+// to these views expire at the end of the callback.
+struct FusedMapsSink : ReportingSink {
+  virtual void OnFused(const std::vector<Frame>&, const std::vector<Maps>&, ThreadPool&) = 0;
 };
 // SDK 3.0 replay binaries link the original fusion entry point directly.
 void FuseDepthMaps(const std::vector<Frame>&, const std::vector<Maps>&, const Neighbors&,

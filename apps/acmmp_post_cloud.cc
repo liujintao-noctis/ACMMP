@@ -2,10 +2,13 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 
 #include "io/config_reader.h"
+#include "io/scene_io.h"
+#include "io/seed_cli.h"
 #include "post/cloud_clean_mls.h"
 #include "post/depth_planar_refine.h"
 
@@ -45,6 +48,9 @@ class Arguments {
   void Read(const std::string& key, float& value) {
     if (args_.count(key)) value = io::ParseFloat(Take(key));
   }
+#ifdef ACMMP_HAS_GS_SEED
+  seed::Settings SeedSettings() { return seed::TakeSettings(args_); }
+#endif
   void Done() const {
     if (!args_.empty()) throw std::invalid_argument("unknown option " + args_.begin()->first);
   }
@@ -52,6 +58,56 @@ class Arguments {
  private:
   std::map<std::string, std::string> args_;
 };
+
+#ifdef ACMMP_HAS_GS_SEED
+// Replay a completed dense reconstruction. Do not assign support or colors
+// to an arbitrary PLY without its measured camera Z and world normals.
+void ReplaySeeds(Arguments& args, const fs::path& input, const fs::path& output, int threads) {
+  auto scene = args.Take("--scene");
+  auto settings = args.SeedSettings();
+  args.Done();
+  if (fs::exists(fs::symlink_status(output))) throw std::invalid_argument("output already exists");
+  auto train = seed::ReadTrainingSet(scene, settings, threads);
+  auto pairs = io::ReadViewPairs(input / "input_pairs.txt");
+  auto& views = train.selected.views;
+  if (pairs.views.size() != views.size())
+    throw std::invalid_argument("keyframe count differs from maps");
+  std::set<uint32_t> selected;
+  for (auto& v : views) selected.insert(v.view_id);
+  for (size_t i = 0; i < views.size(); ++i) {
+    const auto& v = pairs.views[i];
+    if (v.view_id != views[i].view_id || v.source_view_ids.empty())
+      throw std::invalid_argument("unexpected dense pair list");
+    std::set<uint32_t> seen;
+    for (uint32_t id : v.source_view_ids)
+      if (id == v.view_id || !selected.count(id) || !seen.insert(id).second)
+        throw std::invalid_argument("invalid dense source ID");
+  }
+  auto saved = post::ReadDenseMaps(input);
+  if (saved.size() != views.size()) throw std::invalid_argument("missing dense views");
+  int edge = 0;
+  for (const auto& m : saved) edge = std::max(edge, int(std::max(m.camera.width, m.camera.height)));
+  std::vector<seed::SeedMap> maps;
+  for (size_t i = 0; i < saved.size(); ++i) {
+    auto& m = saved[i];
+    auto& c = m.camera;
+    auto expected = detail::ScaleCamera(views[i].camera, edge);
+    auto same = [](double a, double b) { return std::abs(a - b) < 1.e-7; };
+    if (m.view_id != views[i].view_id || c.width != expected.width || c.height != expected.height ||
+        !std::equal(c.T_cw.begin(), c.T_cw.end(), expected.T_cw.begin(), same) ||
+        !std::equal(c.intrinsic.begin(), c.intrinsic.end(), expected.intrinsic.begin(), same))
+      throw std::invalid_argument("dense calibration or view ID mismatch");
+    cv::Size size(c.width, c.height);
+    maps.push_back(
+        {c, cv::Mat(size, CV_32FC1, m.depth.data()), cv::Mat(size, CV_32FC3, m.normal.data()), {}});
+  }
+  detail::ThreadPool pool(threads);
+  auto cloud =
+      seed::ProcessFused(train, post::ReadCloud(input / "ACMMP_model.ply"), std::move(maps), pool);
+  seed::WriteBundle(output, train, edge, cloud);
+  std::cout << "seeds=" << cloud.seeds.size() << " fallback=" << cloud.fallback.size();
+}
+#endif
 
 void Run(Arguments args) {
   auto mode = args.Take("--mode");
@@ -76,6 +132,10 @@ void Run(Arguments args) {
     std::cout << "views=" << s.views << " with_cost=" << s.with_cost << " with_edge=" << s.with_edge
               << " valid=" << s.valid << " large_regions=" << s.regions
               << " accepted_planes=" << s.accepted << " pulled=" << s.pulled;
+#ifdef ACMMP_HAS_GS_SEED
+  } else if (mode == "gs-seed") {
+    ReplaySeeds(args, input, output, threads);
+#endif
   } else if (mode == "cloud-clean-mls") {
     post::CloudCleanOptions options;
     options.threads = threads;
@@ -107,6 +167,12 @@ void Run(Arguments args) {
 int main(int argc, char** argv) {
   if (argc == 1 || std::string(argv[1]) == "--help") {
     std::cout << kHelp;
+#ifdef ACMMP_HAS_GS_SEED
+    std::cout << "\nacmmp_post_cloud --mode gs-seed --in DENSE_DIR --scene TRAIN_DIR "
+                 "--out NEW_DIR [--gs-seed-keyframes N] [--gs-seed-sfm TXT_DIR] "
+                 "[--gs-seed-split JSON] [--threads 6]\n"
+                 "  Recheck an existing cloud against matching keyframe maps.\n";
+#endif
     return argc == 1;
   }
   try {

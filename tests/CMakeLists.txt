@@ -4,6 +4,9 @@ target_link_libraries(acmmp_tests PRIVATE GTest::gtest_main acmmp_scene_io)
 if(ACMMP_ENABLE_CUDA)
   target_compile_definitions(acmmp_tests PRIVATE ACMMP_HAS_CUDA)
 endif()
+if(ACMMP_HAS_GS_SEED)
+  target_sources(acmmp_tests PRIVATE seed_cloud_test.cc)
+endif()
 include(GoogleTest)
 gtest_discover_tests(acmmp_tests)
 
@@ -18,6 +21,18 @@ if(ACMMP_BUILD_TOOLS)
     endif()
     execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import cv2, numpy"
                     RESULT_VARIABLE have_python_modules ERROR_QUIET)
+    if(ACMMP_HAS_GS_SEED)
+      execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import numpy, PIL, scipy.spatial"
+                      RESULT_VARIABLE have_seed_modules ERROR_QUIET)
+      if(have_seed_modules EQUAL 0)
+        add_test(NAME Tools.SeedContract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_validate_seed_bundle.py")
+        add_test(NAME Tools.SeedCli
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/seed_cli_test.py"
+                         "$<TARGET_FILE:acmmp_select_views>" "$<TARGET_FILE:acmmp_post_cloud>"
+                         "$<TARGET_FILE:acmmp_reconstruct>")
+      endif()
+    endif()
     if(have_python_modules EQUAL 0)
       add_test(NAME Tools.EvaluateReconstruction
                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/evaluate_reconstruction_test.py")

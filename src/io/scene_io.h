@@ -15,6 +15,11 @@ struct OutputOptions {
   bool save_depth = true, save_normal = true, save_cost = false, save_point_cloud = true;
 };
 Scene ReadViewPairs(const fs::path&);
+Camera ReadCameraFile(const fs::path& scene, uint32_t id);
+fs::path ImagePath(const fs::path& scene, uint32_t id);
+SceneInput LoadSelectedScene(const fs::path& path, Scene views, int threads,
+                             const fs::path& priors_dir, int max_edge,
+                             bool load_prior_normals = true);
 cv::Mat ReadPriorEdge(const fs::path&, cv::Size native, cv::Size target);
 // max_edge aligns images and priors for the public View contract. Without
 // priors the pyramid owns resizing, preserving the original sampling order.
