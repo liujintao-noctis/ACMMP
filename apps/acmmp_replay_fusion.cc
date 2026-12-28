@@ -217,9 +217,9 @@ void ReplayFusion(const ReplayOptions& run) {
   for (const auto& v : views) {
     auto n = size_t(v.camera.width) * v.camera.height;
     largest = std::max(largest, n);
-    if (edge_only)
-      worker_bytes = std::max(worker_bytes, size_t(v.image.width) * v.image.height);
-    const auto strip = PlanFusionStrip(o, v.camera.width, v.camera.height, v.source_view_ids.size());
+    if (edge_only) worker_bytes = std::max(worker_bytes, size_t(v.image.width) * v.image.height);
+    const auto strip =
+        PlanFusionStrip(o, v.camera.width, v.camera.height, v.source_view_ids.size());
     strip_bytes = std::max(strip_bytes, strip.bytes);
     input_bytes += size_t(v.image.stride) * v.image.height;
     pixels += n;

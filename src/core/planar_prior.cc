@@ -103,8 +103,7 @@ Prior BuildPlanarPrior(const Maps& maps, const Lens& c, cv::Mat* mesh, const cv:
     if (edge_aware) {
       // Reject degenerate slivers and cross-boundary / cross-surface triangles.
       const float area = std::abs(EdgeCross(a, b, float(d.x), float(d.y)));
-      const float perim =
-          float(cv::norm(a - b) + cv::norm(b - d) + cv::norm(d - a));
+      const float perim = float(cv::norm(a - b) + cv::norm(b - d) + cv::norm(d - a));
       if (area < 4.f || area < 0.01f * perim * perim * 0.1f) continue;
       cv::Vec3f na = cam_normal(a), nb = cam_normal(b), nd_n = cam_normal(d);
       const float len_a = float(cv::norm(na)), len_b = float(cv::norm(nb)),

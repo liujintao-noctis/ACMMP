@@ -304,8 +304,7 @@ void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, Thr
           progress = true;
           const bool has_ext = o.use_external_prior && scene.views[current].prior.depth != nullptr;
           a.last_reference = has_ext ? current : -1;
-          const bool run_delaunay =
-              o.planar_prior && !(has_ext && o.external_prior_skip_delaunay);
+          const bool run_delaunay = o.planar_prior && !(has_ext && o.external_prior_skip_delaunay);
           if (a.pass == Pass::Photo && run_delaunay) {
             pending.Submit(pool, current, [&, i = current] {
               auto start = Clock::now();
@@ -315,9 +314,9 @@ void RunPyramidPass(const Scene& scene, const Options& o, Statistics& stats, Thr
                 frames[i].gray.convertTo(bytes, CV_8U);
                 cv::cvtColor(bytes, mesh, cv::COLOR_GRAY2BGR);
               }
-              auto prior = BuildPlanarPrior(output.data[i], frames[i].lens,
-                                            o.save_triangulation ? &mesh : nullptr,
-                                            &frames[i].gray, &o);
+              auto prior =
+                  BuildPlanarPrior(output.data[i], frames[i].lens,
+                                   o.save_triangulation ? &mesh : nullptr, &frames[i].gray, &o);
               if (o.save_triangulation)
                 DumpMesh(o.diagnostics_directory, level, scene.views[i].view_id, mesh);
               return std::make_pair(std::move(prior), Ms(start));

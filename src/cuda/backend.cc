@@ -184,7 +184,7 @@ class Engine final : public Backend {
       anchor_stride_ = capacity_ * anchor_slots;
       const size_t entry = 3 * capacity_ * sizeof(float4) + anchor_stride_ * sizeof(short2);
       cached_views_ = ReferenceCacheCount(plan.available, reserved, tex_limit_ * plan.texture,
-                                         entry, stats.views.size());
+                                          entry, stats.views.size());
       if (cached_views_) {
         references_ = std::make_unique<Allocation<float4>>(3 * cached_views_ * capacity_);
         anchors_ = std::make_unique<Allocation<short2>>(cached_views_ * anchor_stride_);

@@ -67,7 +67,8 @@ __global__ void InitializePlanes(Inputs* src, Buffers b, PatchMatchParams p, boo
   if (prefer_ext) {
     // Seed coherently from the aligned foundation-model plane with mild jitter.
     const float4 ep = b.ext_prior[i];
-    const float z = fminf(p.depth_max, fmaxf(p.depth_min, b.ext_meta[i].z * (0.97f + 0.06f * curand_uniform(state))));
+    const float z = fminf(
+        p.depth_max, fmaxf(p.depth_min, b.ext_meta[i].z * (0.97f + 0.06f * curand_uniform(state))));
     f = GeneratePerturbedNormal(c, pt, ep, state, 0.025f * M_PI);
     f.w = PlaneOffsetAtDepth(c, pt, z, f);
   } else if (weak_prev) {
