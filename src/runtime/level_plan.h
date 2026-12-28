@@ -41,7 +41,6 @@ inline constexpr CudaTile kUpdateTiles[] = {kDefaultUpdateTile, {32, 8}, {16, 8}
 struct CudaUpdateConfig {
   CudaTile tile = kDefaultUpdateTile;
   std::optional<bool> shared_gray;
-  bool compact_protected_apd_update = false;
 };
 
 bool FitsCudaLaunch(const CudaLaunchLimits&, CudaTile, int width, int height, int rows_per_thread,
@@ -52,7 +51,6 @@ struct LevelPlan {
   size_t available = 0, workspace = 0, texture = 0, texture_limit = 0, host_bytes = 0;
   bool spill = false;
   CudaUpdateConfig update;
-  bool cache_apd_references = false;
 };
 
 // Keep all planned texture slots and the allocation margin. Only a bounded

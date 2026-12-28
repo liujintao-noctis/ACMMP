@@ -110,6 +110,28 @@ template <int Capacity, bool CachedGray, bool UseExtPrior, int ApdTaps, bool Ext
           bool CompactProtected = false>
 __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, PatchMatchParams p,
                                                        int iter, int color, bool protect) {
+  const Lens* cameras = src->cameras;
+  const cudaTextureObject_t* images = src->images;
+  const cudaTextureObject_t* depths = src->depths;
+  static_assert(!CompactProtected || (CachedGray && UseExtPrior && ApdTaps == 9 && Capacity == 8));
+  if constexpr (Extended && CompactProtected) {
+    // Every lane scores the same camera slots many times. Stage just this
+    // view's inputs, using the tile load's barrier before their first read.
+    __shared__ Lens local_cameras[Capacity + 1];
+    __shared__ CameraPair local_pairs[Capacity];
+    __shared__ cudaTextureObject_t local_images[Capacity + 1], local_depths[Capacity + 1];
+    const int i = threadIdx.y * blockDim.x + threadIdx.x;
+    if (i < p.num_images) {
+      local_cameras[i] = cameras[i];
+      local_images[i] = images[i];
+      local_depths[i] = depths[i];
+      if (i > 0) local_pairs[i - 1] = p.pairs[i - 1];
+    }
+    cameras = local_cameras;
+    images = local_images;
+    depths = local_depths;
+    p.pairs = local_pairs;
+  }
   ReferenceTile tile;
   if constexpr (CachedGray) {
     extern __shared__ float reference_gray[];
@@ -122,16 +144,15 @@ __global__ __launch_bounds__(256, 2) void UpdatePlanes(Inputs* src, Buffers b, P
       tile = LoadReferenceTileExt(src->images[0], b.ext_meta, src->cameras[0].width,
                                   src->cameras[0].height, color, reference_gray + weights);
       if constexpr (compact)
-        CacheCenterWeights<Extended>(tile, reference_gray, p, src->cameras[0],
-                                     CheckerboardPixel(color));
+        CacheCenterWeights<Extended, Extended && CompactProtected>(
+            tile, reference_gray, p, src->cameras[0], CheckerboardPixel(color));
     } else {
       tile = LoadReferenceTile(src->images[0], color, reference_gray);
     }
   }
   PropagateAndRefine<Capacity, CachedGray, UseExtPrior, ApdTaps, Extended, CompactProtected>(
-      src->images, src->depths, src->cameras, b.snapshot, b.snapshot_cost, b.planes, b.cost,
-      b.previous, b.random, b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile,
-      protect);
+      images, depths, cameras, b.snapshot, b.snapshot_cost, b.planes, b.cost, b.previous, b.random,
+      b.selected, b.prior, b.mask, CheckerboardPixel(color), p, iter, tile, protect);
 }
 __global__ void FilterDepth(Inputs* src, Buffers b, int color) {
   MedianFilterDepth(src->cameras, b.planes, b.cost, CheckerboardPixel(color));

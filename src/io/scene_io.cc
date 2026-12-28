@@ -8,9 +8,9 @@
 #include <opencv2/imgproc.hpp>
 #include <sstream>
 
-#include "core/reconstruction_internal.h"
-#include "io/config_reader.h"
+#include "indoor_config.h"
 #include "io/diagnostics.h"
+#include "patchmatch/apd_config.h"
 #include "runtime/thread_pool.h"
 
 namespace acmmp::io {
@@ -107,7 +107,8 @@ Scene ReadViewPairs(const fs::path& path) {
   }
   return result;
 }
-SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_dir, int max_edge) {
+SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_dir, int max_edge,
+                     bool load_prior_normals) {
   SceneInput result;
   result.scene = ReadViewPairs(path / "pair.txt");
   int n = int(result.scene.views.size());
@@ -117,7 +118,7 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
     if (!fs::is_directory(priors_dir))
       throw std::runtime_error("invalid prior directory: " + priors_dir.string());
     result.prior_depths.resize(n);
-    result.prior_normals.resize(n);
+    if (load_prior_normals) result.prior_normals.resize(n);
     result.prior_confs.resize(n);
     result.prior_edges.resize(n);
   }
@@ -169,7 +170,7 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
         v.prior.width = c.width;
         v.prior.height = c.height;
         auto normal_path = priors_dir / (name + "_normal.dmb");
-        if (fs::is_regular_file(normal_path)) {
+        if (load_prior_normals && fs::is_regular_file(normal_path)) {
           cv::Mat normal = ReadPriorDmb(normal_path, orig_w, orig_h, c.width, c.height, 3);
           result.prior_normals[i] =
               (uint32_t(normal.cols) != c.width || uint32_t(normal.rows) != c.height)
@@ -199,8 +200,34 @@ SceneInput LoadScene(const fs::path& path, int threads, const fs::path& priors_d
     throw std::runtime_error("no matching depth priors in " + priors_dir.string());
   return result;
 }
-void LoadReconstructionConfig(const fs::path& path, Options& o, OutputOptions& flags) {
-  cv::FileStorage file(path.string(), cv::FileStorage::READ);
+bool UseFusionPriors(const Options& o, const AccuracyOptions& accuracy, const fs::path& dir) {
+  if (o.fusion_mode != 1) return false;
+  if (o.fusion.prior_completion && dir.empty())
+    throw std::invalid_argument("verified prior completion requires --priors DIR");
+  return !dir.empty() && (o.fusion.prior_completion ||
+                          (o.fusion.joint_consistency && accuracy.joint_prior_penalty > 0.f));
+}
+
+void AttachFusionPriors(const Scene& scene, Options& o) {
+  o.fusion.priors.clear();
+  o.fusion.priors.reserve(scene.views.size());
+  for (const auto& v : scene.views) {
+    const auto& p = v.prior;
+    if (p.width != v.camera.width || p.height != v.camera.height || !p.depth || !p.confidence ||
+        (o.fusion.prior_completion && (!p.edge || !p.normal)))
+      throw std::invalid_argument("missing or misaligned priors for view " +
+                                  std::to_string(v.view_id));
+    o.fusion.priors.push_back(p);
+  }
+}
+
+void LoadPatchMatchConfig(const fs::path& path, Options& o, OutputOptions& flags,
+                          PerformanceOptions& performance, AccuracyOptions& accuracy) {
+  cv::FileStorage file;
+  if (path.empty())
+    file.open(kIndoorConfig, cv::FileStorage::READ | cv::FileStorage::MEMORY);
+  else
+    file.open(path.string(), cv::FileStorage::READ);
   if (!file.isOpened()) throw std::runtime_error("cannot open config " + path.string());
   auto runtime = file["runtime"], mvs = file["reconstruction"], fusion = file["fusion"];
 #define FIELD(section, field) ReadConfigValue(section, #field, o.field)
@@ -248,6 +275,17 @@ void LoadReconstructionConfig(const fs::path& path, Options& o, OutputOptions& f
   FIELD(mvs, apd_strong_var);
   FIELD(mvs, apd_center_weight);
   FIELD(mvs, apd_plane_rel);
+  FIELD(mvs, apd_taps);
+  FIELD(mvs, apd_trigger_cost);
+  FIELD(mvs, apd_min_conf);
+  FIELD(mvs, external_prior_diffuse);
+  if (!mvs["external_prior_protect_converged"].empty()) {
+    bool enabled = false;
+    ReadConfigValue(mvs, "external_prior_protect_converged", enabled);
+    SetPriorProtection(o, enabled);
+  }
+  ReadConfigValue(mvs, "final_patchmatch_iterations", performance.final_patchmatch_iterations);
+  ReadConfigValue(mvs, "final_geometric_iterations", performance.final_geometric_iterations);
   // Do not silently interpret a retired experimental configuration as plain fusion.
   int legacy_stage = 0;
   ReadConfigValue(fusion, "fusion_stage", legacy_stage);
@@ -261,6 +299,7 @@ void LoadReconstructionConfig(const fs::path& path, Options& o, OutputOptions& f
   FIELD(fusion, min_free_space_violations);
   FIELD(fusion, free_space_ratio);
 #undef FIELD
+  ReadFusionConfig(fusion, o.fusion, accuracy);
   auto output = file["output"];
   ReadConfigValue(output, "save_depth", flags.save_depth);
   ReadConfigValue(output, "save_normal", flags.save_normal);
@@ -375,6 +414,33 @@ void ReconstructionWriter::Finish(const Statistics& s) {
   STAT(threads);
   STAT(streams);
   STAT(tuned);
+  if (!s.levels.empty()) {
+    out << "compact_apd_update_launches" << double(apd.compact_update_launches)
+        << "apd_reference_cache_hits" << double(apd.reference_cache_hits);
+  }
 #undef STAT
+}
+
+void ReconstructionWriter::WriteFusionSummary(const Options& o, const AccuracyOptions& requested,
+                                              const Statistics& stats, size_t cost_views) const {
+  const auto accuracy = detail::EffectiveAccuracy(o, requested);
+  cv::FileStorage file((dir_ / "fusion.json").string(), cv::FileStorage::WRITE);
+  if (!file.isOpened()) throw std::runtime_error("cannot write fusion report");
+  file << "fusion_mode" << o.fusion_mode << "max_normal_angle_deg" << o.max_normal_angle_deg
+       << "min_free_space_violations" << o.min_free_space_violations << "free_space_ratio"
+       << o.free_space_ratio << "min_consistent_views" << o.min_consistent_views
+       << "max_reprojection_error_px" << o.max_reprojection_error_px << "max_relative_depth_error"
+       << o.max_relative_depth_error << "input_valid" << double(stats.valid_pixels) << "emitted"
+       << double(stats.points);
+  if (o.fusion_mode != 1) return;
+  file << "cost_views" << int(cost_views) << "prior_views" << int(o.fusion.priors.size());
+  auto write = [&](const char* key, auto value) { file << key << value; };
+  FusionFields(o.fusion, write);
+  FusionAccuracyFields(accuracy, write);
+  if (accuracy.NeedsJointSample())
+    file << "joint_sample_positions" << double(sample.positions) << "joint_sample_eligible"
+         << double(sample.eligible) << "joint_sample_passed" << double(sample.passed)
+         << "joint_support_cap" << sample.support_cap << "high_coverage_views"
+         << int(std::count(sample.high_coverage.begin(), sample.high_coverage.end(), 1));
 }
 }  // namespace acmmp::io

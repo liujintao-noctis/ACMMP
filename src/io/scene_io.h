@@ -3,7 +3,7 @@
 #include <fstream>
 #include <opencv2/core.hpp>
 
-#include "acmmp/acmmp.h"
+#include "core/reconstruction_internal.h"
 namespace acmmp::io {
 namespace fs = std::filesystem;
 struct SceneInput {
@@ -14,19 +14,22 @@ struct SceneInput {
 struct OutputOptions {
   bool save_depth = true, save_normal = true, save_cost = false, save_point_cloud = true;
 };
-void LoadReconstructionConfig(const fs::path&, Options&, OutputOptions&);
 Scene ReadViewPairs(const fs::path&);
 cv::Mat ReadPriorEdge(const fs::path&, cv::Size native, cv::Size target);
 // max_edge aligns images and priors for the public View contract. Without
 // priors the pyramid owns resizing, preserving the original sampling order.
 SceneInput LoadScene(const fs::path&, int threads, const fs::path& priors_dir = {},
-                      int max_edge = 0);
-class ReconstructionWriter : public ResultSink {
+                     int max_edge = 0, bool load_prior_normals = true);
+bool UseFusionPriors(const Options&, const AccuracyOptions&, const fs::path& priors_dir);
+void AttachFusionPriors(const Scene&, Options&);
+class ReconstructionWriter : public detail::ReportingSink {
  public:
   ReconstructionWriter(fs::path out, OutputOptions flags);
   Status OnDepth(const DepthMap&) override;
   Status OnPoints(const Point*, size_t) override;
   void Finish(const Statistics&);
+  void WriteFusionSummary(const Options&, const AccuracyOptions&, const Statistics&,
+                          size_t cost_views) const;
 
  private:
   fs::path dir_;

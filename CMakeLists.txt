@@ -64,8 +64,14 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/build_prof
      INPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/build_profile.h.in")
 target_include_directories(acmmp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>")
 if(ACMMP_BUILD_TOOLS OR ACMMP_BUILD_EXAMPLES OR ACMMP_BUILD_TESTS)
+  # Use the installed preset verbatim even when the CLI runs outside the source tree.
+  set(indoor_yaml "${CMAKE_CURRENT_SOURCE_DIR}/config/indoor_p1_apd_v5_accuracy.yaml")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${indoor_yaml}")
+  file(READ "${indoor_yaml}" indoor_config)
+  configure_file(cmake/indoor_config.h.in generated/indoor_config.h @ONLY)
   add_library(acmmp_scene_io STATIC src/io/scene_io.cc)
-  target_include_directories(acmmp_scene_io PUBLIC src ${OpenCV_INCLUDE_DIRS})
+  target_include_directories(acmmp_scene_io PUBLIC src ${OpenCV_INCLUDE_DIRS}
+                             PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
   target_link_libraries(acmmp_scene_io PUBLIC acmmp ${OpenCV_LIBS} Threads::Threads)
 endif()
 if(ACMMP_BUILD_TOOLS)

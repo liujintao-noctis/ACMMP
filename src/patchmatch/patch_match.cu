@@ -24,12 +24,12 @@ decltype(auto) DispatchApd(int taps, F launch) {
   }
 }
 
-template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0>
+template <int Capacity, bool CachedGray = false, bool UseExtPrior = false, int ApdTaps = 0,
+          bool Compact = false>
 bool CanLaunchUpdate(const Device& device, int width, int height, CudaTile tile, bool extended,
-                     size_t shared_bytes = 0, bool compact_protected = false) {
-  auto kernel = extended ? UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, true>
-                         : UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, false>;
-  if (compact_protected) kernel = UpdatePlanes<8, true, true, 9, false, true>;
+                     size_t shared_bytes = 0) {
+  auto kernel = extended ? UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, true, Compact>
+                         : UpdatePlanes<Capacity, CachedGray, UseExtPrior, ApdTaps, false, Compact>;
   cudaFuncAttributes attributes{};
   CUDA_TRY(cudaFuncGetAttributes(&attributes, kernel));
   if (tile.Threads() > attributes.maxThreadsPerBlock ||
@@ -88,19 +88,19 @@ UpdateLaunch PlanPatchMatchLaunch(const Device& device, const Options& options, 
                         : CanLaunchUpdate<8, true>(device, width, height, tile, extended, bytes);
     if (ok) {
       result.reference_shared_bytes = bytes;
-      result.compact_protected_apd_update =
-          preferred.compact_protected_apd_update && !extended && options.use_external_prior &&
-          taps == 9 && ProtectConverged(options) &&
-          CanLaunchUpdate<8>(device, width, height, tile, false, bytes, true);
+      result.supports_compact =
+          (!extended || tile.Threads() == kFastStencilThreads) &&
+          SupportsCompactUpdate(options, device.major, device.minor) &&
+          CanLaunchUpdate<8, true, true, 9, true>(device, width, height, tile, extended, bytes);
     }
   }
   return result;
 }
 
 template <bool Extended>
-static void LaunchPass(Inputs* d, Buffers b, PatchMatchParams params, const Job& job,
-                       int iterations, bool upsample, bool reject_unsupported, UpdateLaunch update,
-                       cudaStream_t s, cudaEvent_t upsampled) {
+static int LaunchPass(Inputs* d, Buffers b, PatchMatchParams params, const Job& job, int iterations,
+                      bool upsample, bool reject_unsupported, UpdateLaunch update, cudaStream_t s,
+                      cudaEvent_t upsampled) {
   const auto& ref = job.lenses[0];
   const size_t n = size_t(ref.width) * ref.height;
   dim3 block(kFullTile.width, kFullTile.height);
@@ -160,6 +160,10 @@ static void LaunchPass(Inputs* d, Buffers b, PatchMatchParams params, const Job&
     CUDA_TRY(
         cudaMemcpyAsync(b.snapshot_cost, costs, n * sizeof(float), cudaMemcpyDeviceToDevice, s));
   };
+  // A single level may mix Delaunay jobs, missing priors and both source capacities.
+  const bool compact = update.supports_compact && protect && !params.planar_prior &&
+                       params.apd_taps == 9 && params.num_images <= 9;
+  int compact_launches = 0;
   for (int it = 0; it < iterations; ++it) {
     for (int color = 0; color < 2; ++color) {
       // Near hypotheses can read same-color offsets. Freeze both fields for this half-step.
@@ -180,13 +184,11 @@ static void LaunchPass(Inputs* d, Buffers b, PatchMatchParams params, const Job&
           UpdatePlanes<32, false, prior, pattern, Extended>
               <<<update_grid, update_block, 0, s>>>(d, b, params, it, color, protect);
       };
-      // Recheck the per-view state: a level may include unprioritized views,
-      // Delaunay passes and references with more than eight sources.
-      if (update.compact_protected_apd_update && protect && !params.planar_prior &&
-          params.apd_taps == 9 && params.num_images <= 9) {
-        UpdatePlanes<8, true, true, 9, false, true>
+      if (compact) {
+        UpdatePlanes<8, true, true, 9, Extended, true>
             <<<update_grid, update_block, update.reference_shared_bytes, s>>>(d, b, params, it,
                                                                               color, true);
+        ++compact_launches;
       } else if (params.use_ext_prior)
         DispatchApd(params.apd_taps, [&](auto taps) { launch(std::true_type{}, taps); });
       else
@@ -226,16 +228,17 @@ static void LaunchPass(Inputs* d, Buffers b, PatchMatchParams params, const Job&
     RejectUnsupported<<<(n + 255) / 256, 256, 0, s>>>(d, b, params, n, reject_unsupported);
     CUDA_TRY(cudaGetLastError());
   }
+  return compact_launches;
 }
 
 // Keep the old specialization free of optional matching branches. Even a dead
 // runtime path can change fast-math contraction and alter a later random walk.
-void LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& job, int iterations,
-                      bool upsample, bool reject_unsupported, UpdateLaunch update, cudaStream_t s,
-                      cudaEvent_t upsampled) {
+int LaunchPatchMatch(Inputs* d, Buffers b, PatchMatchParams params, const Job& job, int iterations,
+                     bool upsample, bool reject_unsupported, UpdateLaunch update, cudaStream_t s,
+                     cudaEvent_t upsampled) {
   auto launch = params.center_cross || params.adaptive_propagation || params.spherical_refinement
                     ? LaunchPass<true>
                     : LaunchPass<false>;
-  launch(d, b, params, job, iterations, upsample, reject_unsupported, update, s, upsampled);
+  return launch(d, b, params, job, iterations, upsample, reject_unsupported, update, s, upsampled);
 }
 }  // namespace acmmp::detail

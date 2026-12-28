@@ -89,7 +89,7 @@ struct Options {
   float planar_max_edge_grad = 40.f;
   bool low_light_clahe = false;
   float low_light_clahe_clip = 2.0f;
-  int fusion_mode = 0;  // 0 = F0 baseline, 1 = weighted avg + normal check + free-space rejection
+  int fusion_mode = 0;  // 0 = reference rays (e.g. anchors), 1 = weighted indoor fusion.
   float max_normal_angle_deg = 25.f;
   int min_free_space_violations = 2;
   float free_space_ratio = 0.05f;
@@ -137,11 +137,13 @@ struct Options {
     float prior_max_normal_angle_deg = 12.f;
     int prior_min_views = 2;
     // Optional borrowed priors in frame order, aligned to the final depth maps.
+    // If empty, joint scoring can use Scene views when every view provides
+    // depth and confidence at the final resolution.
     // Camera-space normals, confidence and edges are required for completion.
     std::vector<PriorView> priors;
 
     // Optional refinements for fusion_mode == 1. Distances use the input scale.
-    bool subpixel_match = false;
+    bool subpixel_match = true;
     float max_plane_dist_ratio = 0.f;  // Fraction of predicted source Z. Zero disables this cap.
     float max_plane_dist_m = 0.f;      // Only set for metric scenes. Both caps apply if enabled.
     float weak_tex_max_var = 0.f;      // 3x3 grayscale variance, [0,255] intensity units squared.
@@ -150,15 +152,14 @@ struct Options {
     float dedup_cell_scale = 0.f;   // Radius in pixel footprints. Zero selects one footprint.
     float dedup_normal_deg = 35.f;  // Only merge surfaces with more closely aligned normals.
 
-    // Optional v4 checks for weighted MVS fusion. The score is the arithmetic
-    // mean over surviving source cameras, never over the reference itself.
-    bool joint_consistency = false;
-    float joint_normal_deg = 10.f;
-    float joint_min_score = 0.30f;
-    float joint_weak_min_score = 0.45f;
-    float reliability_max_var = 16.f;  // 3x3 gray variance for both v4 checks.
-    bool visibility_conflicts = false;
-    bool visibility_all_views = false;  // Include non-paired cameras for conflict checks only.
+    // Average the surviving source scores without counting the reference.
+    bool joint_consistency = true;
+    float joint_normal_deg = 15.f;
+    float joint_min_score = 0.17f;
+    float joint_weak_min_score = 0.23f;
+    float reliability_max_var = 16.f;  // 3x3 gray variance for score and visibility checks.
+    bool visibility_conflicts = true;
+    bool visibility_all_views = true;  // Unpaired cameras can veto but never vote.
     float conflict_depth_ratio = 0.01f;
     int strong_conflict_views = 2;
     int weak_conflict_views = 4;
@@ -186,11 +187,28 @@ struct PerformanceOptions {
   int final_geometric_iterations = -1;
   // Still deliver camera metadata to OnDepth but omit all three sample arrays.
   bool depth_metadata_only = false;
-  // Reduce loop unrolling for protected, shared-memory 9-tap APD updates
-  // outside Delaunay passes (standard non-extended path, <=8 sources).
-  bool compact_protected_apd_update = false;
-  // Reuse immutable priors, patch statistics and anchors within each level.
-  bool cache_apd_references = false;
+  // Deprecated SDK 3.0 layout slots. Both optimizations are automatic.
+  // These values are ignored, including false from previously built clients.
+  bool compact_protected_apd_update = true;
+  bool cache_apd_references = true;
+};
+
+// Passed separately so applications built against SDK 3.0 keep their original layouts.
+struct AccuracyOptions {
+  // Raise the measured joint-score threshold for one or two sources when their
+  // depths disagree with confident, aligned priors. No prior means no penalty.
+  float joint_prior_penalty = 0.8f;
+  // Estimate joint-score rejection on well-supported measurements. Allow a
+  // bounded multi-view bonus only if the joint test rejects over two thirds.
+  bool adaptive_joint_score = true;
+  // A high-coverage camera may veto weak texture for a depth gap above
+  // this fraction of measured Z, up to free_space_ratio. Zero disables.
+  float high_coverage_conflict_depth_ratio = 0.005f;
+
+  bool NeedsJointSample() const {
+    return adaptive_joint_score || high_coverage_conflict_depth_ratio > 0.f;
+  }
+  bool Enabled() const { return joint_prior_penalty > 0.f || NeedsJointSample(); }
 };
 
 struct ViewStatistics {

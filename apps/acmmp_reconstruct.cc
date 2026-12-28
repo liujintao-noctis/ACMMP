@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
           << "acmmp_reconstruct --input DIR --output NEW_DIR [--config YAML] [--cpu-threads "
              "N] [--gpu-streams N] [--gpu-memory-mb N] [--host-memory-mb N] [--profile FILE] "
              "[--max-size N] "
-             "[--device N] [--save-cost 1] [--priors DIR] [--fusion-mode 0|1] "
+             "[--device N] [--save-cost 0|1] [--priors DIR] [--fusion-mode 0|1] "
              "[--edge-aware-prior 0|1] [--low-light-clahe 0|1] [--use-external-prior 0|1] "
              "[--ext-edge-mask 0|1] [--ext-completion 0|1] [--ext-weight F] [--ext-apd 0|1] "
              "[--apd-taps 9|13|25] [--apd-trigger-cost F] [--apd-min-conf F] "
@@ -21,10 +21,12 @@ int main(int argc, char** argv) {
              "[--ext-cost-thresh F] [--ext-diffuse 0|1] [--ext-protect-converged 0|1] "
              "[--center-cross 0|1] [--adaptive-propagation 0|1] [--spherical-refinement 0|1]\n"
              "ACMMP DIR\n"
-             "Use 9 or 13 taps for soft-gated APD. 25 preserves legacy APD (default).\n"
+             "With --priors and no --config, use the indoor V5 preset (9-tap APD, "
+             "1600 px, weighted fusion). Otherwise the general defaults use native "
+             "resolution and F0.\n"
              "Prior protection defaults on for 9/13-tap APD and off otherwise.\n"
-             "--max-size 0 preserves input resolution (default). Use 2..65535 to cap "
-             "the long edge. At most four pyramid levels.\n";
+             "--max-size 0 keeps native resolution. Use 2..65535 to cap the long edge. "
+             "At most four pyramid levels.\n";
       return argc == 1 ? 1 : 0;
     }
     std::map<std::string, std::string> args;
@@ -48,9 +50,17 @@ int main(int argc, char** argv) {
       options.top_k = 0;
     io::OutputOptions flags;
     PerformanceOptions performance;
+    AccuracyOptions accuracy;
     flags.save_cost = legacy;
-    if (args.count("--config"))
-      io::LoadPatchMatchConfig(get("--config"), options, flags, &performance);
+    std::filesystem::path priors_dir;
+    if (args.count("--priors")) priors_dir = get("--priors");
+    if (args.count("--config")) {
+      auto path = get("--config");
+      if (path.empty()) throw std::invalid_argument("empty --config");
+      io::LoadPatchMatchConfig(path, options, flags, performance, accuracy);
+    } else if (!priors_dir.empty()) {
+      io::LoadPatchMatchConfig({}, options, flags, performance, accuracy);
+    }
     auto num = [&](const char* key, int& x) {
       if (args.count(key)) x = io::ParseInteger(get(key));
     };
@@ -62,8 +72,6 @@ int main(int argc, char** argv) {
     num("--max-size", options.max_image_size);
     if (args.count("--profile")) options.profile_path = get("--profile");
     if (args.count("--save-cost")) flags.save_cost = io::ParseFlag(get("--save-cost"));
-    std::filesystem::path priors_dir;
-    if (args.count("--priors")) priors_dir = get("--priors");
     num("--fusion-mode", options.fusion_mode);
     if (args.count("--edge-aware-prior"))
       options.edge_aware_planar_prior = io::ParseFlag(get("--edge-aware-prior"));
@@ -104,35 +112,21 @@ int main(int argc, char** argv) {
     options.scratch_directory = output;
     performance.depth_metadata_only = !flags.save_depth && !flags.save_normal && !flags.save_cost;
     options.diagnostics_directory = output + "/intermediate";
-    cv::setNumThreads(1);
-    Reconstructor engine;
-    Status status = engine.Initialize(options, performance);
-    if (!status) throw std::invalid_argument(status.message);
-    const bool complete = options.fusion_mode == 1 && options.fusion.prior_completion;
-    if (complete && priors_dir.empty())
-      throw std::invalid_argument("verified prior completion requires --priors DIR");
-    if (options.use_external_prior && priors_dir.empty())
-      std::cerr << "No --priors directory supplied. Matching without external priors.\n";
-    if (!options.use_external_prior && !complete && !priors_dir.empty())
-      std::cerr << "Priors supplied but disabled. Use --use-external-prior 1 for matching.\n";
+    // Keep OpenCV serial without creating a one-worker TBB arena.
+    cv::setNumThreads(0);
+    detail::ValidateOptions(options);
+    detail::ValidateAccuracyOptions(options, accuracy);
+    const bool fusion_priors = io::UseFusionPriors(options, accuracy, priors_dir);
     auto data = io::LoadScene(
         input,
         options.cpu_threads
             ? std::min(options.cpu_threads, int(std::max(1u, std::thread::hardware_concurrency())))
             : 4,
         priors_dir, options.max_image_size);
-    if (complete) {
-      options.fusion.priors.reserve(data.scene.views.size());
-      for (const auto& v : data.scene.views) {
-        const auto& p = v.prior;
-        if (!p.depth || !p.normal || !p.confidence || !p.edge)
-          throw std::invalid_argument("incomplete fusion priors for view " +
-                                      std::to_string(v.view_id));
-        options.fusion.priors.push_back(p);
-      }
-      status = engine.Initialize(options, performance);
-      if (!status) throw std::invalid_argument(status.message);
-    }
+    if (fusion_priors) io::AttachFusionPriors(data.scene, options);
+    Reconstructor engine;
+    Status status = engine.Initialize(options, performance, accuracy);
+    if (!status) throw std::invalid_argument(status.message);
     io::ReconstructionWriter files(output, flags);
     std::filesystem::copy_file(std::filesystem::path(input) / "pair.txt",
                                std::filesystem::path(output) / "input_pairs.txt");
@@ -144,9 +138,13 @@ int main(int argc, char** argv) {
       return 2;
     }
     files.Finish(stats);
+    files.WriteFusionSummary(options, accuracy, stats, stats.views.size());
     std::cout << stats.total_ms << " ms, " << stats.points << " points, " << stats.threads
               << " workers, " << stats.streams << " streams\n";
     return 0;
+  } catch (const acmmp::Status& s) {
+    std::cerr << s.stage << ": " << s.message << "\n";
+    return 1;
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";
     return 1;

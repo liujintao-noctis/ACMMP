@@ -10,6 +10,42 @@
 
 #include "core/reconstruction_internal.h"
 namespace acmmp::detail {
+void ValidateAccuracyOptions(const Options& o, const AccuracyOptions& a) {
+  if (!(a.joint_prior_penalty >= 0.f && a.joint_prior_penalty <= 2.f))
+    throw Status{Error::kInvalidArgument, "joint_prior_penalty must be in [0, 2]", "initialize"};
+  const auto& f = o.fusion;
+  const bool visibility =
+      o.fusion_mode == 1 && f.joint_consistency && f.visibility_conflicts && f.visibility_all_views;
+  if (!(a.high_coverage_conflict_depth_ratio >= 0.f &&
+        a.high_coverage_conflict_depth_ratio < (visibility ? o.free_space_ratio : 1.f)))
+    throw Status{Error::kInvalidArgument,
+                 "high_coverage_conflict_depth_ratio must be in [0, free_space_ratio)",
+                 "initialize"};
+}
+
+AccuracyOptions EffectiveAccuracy(const Options& o, AccuracyOptions a) {
+  if (o.fusion_mode != 1 || !o.fusion.joint_consistency) return {0.f, false, 0.f};
+  // Missing priors only affect the prior term. Sampling uses measured maps.
+  if (o.fusion.priors.empty()) a.joint_prior_penalty = 0.f;
+  if (!o.fusion.visibility_conflicts || !o.fusion.visibility_all_views)
+    a.high_coverage_conflict_depth_ratio = 0.f;
+  return a;
+}
+
+// Check the final map size before scheduling any GPU work.
+void ValidateJointPriors(const Scene& scene, const Options& o) {
+  if (o.fusion.priors.size() != scene.views.size())
+    throw Status{Error::kInvalidArgument, "wrong fusion prior count", "validate"};
+  for (size_t i = 0; i < scene.views.size(); ++i) {
+    const auto& view = scene.views[i];
+    const auto c = ScaleCamera(view.camera, o.max_image_size);
+    const auto& p = o.fusion.priors[i];
+    if (!p.depth || !p.confidence || p.width != c.width || p.height != c.height)
+      throw Status{Error::kInvalidArgument, "expected aligned prior depth and confidence",
+                   "validate", view.view_id};
+  }
+}
+
 void ValidateOptions(const Options& o) {
   const auto& f = o.fusion;
   auto views = [](int n) { return n >= 1 && n <= 32; };

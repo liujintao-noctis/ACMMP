@@ -178,8 +178,7 @@ class Engine final : public Backend {
     workspace_bytes_ = plan.streams * plan.workspace;
     static_assert(sizeof(short2) == 2 * sizeof(int16_t));
     const int anchor_slots = ApdAnchorSlots(o);
-    if (anchor_slots && o.apd_taps != 25 && plan.cache_apd_references &&
-        o.geometric_iterations > 0) {
+    if (anchor_slots && o.apd_taps != 25 && o.geometric_iterations > 0) {
       // PlanLevel already reserved each stream's private anchor buffer.
       const size_t reserved = workspace_bytes_ + 32 * MiB;
       anchor_stride_ = capacity_ * anchor_slots;
@@ -316,8 +315,11 @@ class Engine final : public Backend {
       w.inputs.Record(s);
       const bool reject_unsupported = job.final_level && job.round == o.geometric_iterations &&
                                       (job.pass != Pass::Photo || !job.run_delaunay);
-      LaunchPatchMatch(d, b, params, job, o.patchmatch_iterations, upsample, reject_unsupported,
-                       launch_, s, w.upsampled.id);
+      apd.compact_update_launches +=
+          LaunchPatchMatch(d, b, params, job, o.patchmatch_iterations, upsample, reject_unsupported,
+                           launch_, s, w.upsampled.id);
+      // Count reuse of the level cache only, never a stream's private scratch.
+      if (using_cached_ref && job.reuse_reference) ++apd.reference_cache_hits;
       w.kernels.Record(s);
       CUDA_TRY(cudaMemcpyAsync(w.transfers.ptr, b.planes, n * sizeof(float4),
                                cudaMemcpyDeviceToHost, s));

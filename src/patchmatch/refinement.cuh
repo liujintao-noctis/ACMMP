@@ -49,7 +49,8 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
                             unsigned int& support, const int2 p, const PatchMatchParams params,
                             const ReferenceTile& tile, bool protect_converged, float ext_alpha,
                             float ext_z, float4 ext_plane) {
-  const bool protect = CompactProtected || (UseExtPrior && protect_converged);
+  const bool protect = (CompactProtected && !Extended) || (UseExtPrior && protect_converged);
+  constexpr bool fast_stencil = Extended && CompactProtected;
   float perturbation = 0.02f;
   const int center = p.y * cameras[0].width + p.x;
 
@@ -129,7 +130,7 @@ __device__ void RefinePlane(const cudaTextureObject_t* images,
     unsigned int valid_views = 0;
     for (int j = 0; j < params.num_images - 1; ++j) {
       if (view_weights[j] > 0) {
-        float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended>(
+        float ncc = BilateralNccCost<CachedGray, UseExtPrior, ApdTaps, Extended, fast_stencil>(
             images[0], cameras[0], images[j + 1], cameras[j + 1], j + 1, p, temp_plane_hypothesis,
             params, tile);
         if (ncc < 2.f) SetViewBit(valid_views, j);

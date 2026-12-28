@@ -46,6 +46,9 @@ void ValidateCameraAndImage(const Camera&, const ImageView&, uint32_t view_id,
                             bool derive_depth = false);
 Neighbors ValidateScene(const Scene&, const Options&);
 void ValidateOptions(const Options&);
+void ValidateAccuracyOptions(const Options&, const AccuracyOptions&);
+AccuracyOptions EffectiveAccuracy(const Options&, AccuracyOptions);
+void ValidateJointPriors(const Scene&, const Options&);
 Camera ScaleCamera(Camera cam, int edge);
 Lens ToLens(const Camera& cam);
 Prior BuildPlanarPrior(const Maps& maps, const Lens& lens, cv::Mat* mesh = nullptr,
@@ -58,8 +61,25 @@ struct FusionStripPlan {
   bool refine;
 };
 FusionStripPlan PlanFusionStrip(const Options&, int width, int height, size_t sources);
+struct JointScoreSample {
+  size_t positions = 0, eligible = 0, passed = 0;
+  float support_cap = 1.f;
+  std::vector<uint8_t> high_coverage;
+};
+// CLI diagnostics travel with the sink for this run. Keep the public
+// Statistics layout and ResultSink vtable unchanged for SDK 3.0 clients.
+struct ReportingSink : ResultSink {
+  ApdStatistics apd;
+  JointScoreSample sample;
+};
+// SDK 3.0 replay binaries link the original fusion entry point directly.
 void FuseDepthMaps(const std::vector<Frame>&, const std::vector<Maps>&, const Neighbors&,
                    const Options&, ThreadPool&, ResultSink&, Statistics&, const std::atomic<bool>&);
+void FuseDepthMaps(const std::vector<Frame>&, const std::vector<Maps>&, const Neighbors&,
+                   const Options&, ThreadPool&, ResultSink&, Statistics&, const std::atomic<bool>&,
+                   const AccuracyOptions&, JointScoreSample* sample = nullptr);
 void RunReconstruction(const Scene&, Options, ResultSink&, Statistics&, const std::atomic<bool>&,
                        const PerformanceOptions&);
+void RunReconstruction(const Scene&, Options, ResultSink&, Statistics&, const std::atomic<bool>&,
+                       const PerformanceOptions&, const AccuracyOptions&);
 }  // namespace acmmp::detail

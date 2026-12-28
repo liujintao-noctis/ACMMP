@@ -26,6 +26,9 @@ falling back to robust high-confidence (cost < 0.08) master MVS anchors if absen
 --moge-version 2 requires a checkpoint with a normal head, e.g. moge-2-vitl-normal.
 --fast-local loads complete local checkpoints without initializing throwaway
 weights (PyTorch >= 2.1). It keeps the same model, views, sampling and alignment.
+Local da3_moge_fast uses four-view windows with stride two by default. Identical
+FP32 inputs to DA3-LARGE's local blocks are reused automatically. All multi-view
+layers still see every view.
 --moge-min-weak-fraction enables a preview trade-off in da3_moge_fast. Stronger
 views keep DA3 depth/confidence and derive normals directly from DA3 depth.
 """
@@ -40,6 +43,7 @@ import sys
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -424,8 +428,15 @@ def _expand_grid(values, size):
     i, x = _axis_weights(np.arange(w), w, values.shape[1])
     j, y = _axis_weights(np.arange(h), h, values.shape[0])
     x, y = x.astype(np.float32), y.astype(np.float32)[:, None]
-    rows = values[:, i] * (1 - x) + values[:, i + 1] * x
-    return rows[j] * (1 - y) + rows[j + 1] * y
+    rows = np.ascontiguousarray(values[:, i] * (1 - x) + values[:, i + 1] * x)
+    # Keep the original float32 endpoint arithmetic. Indexing all rows at
+    # once materializes several image-sized temporaries per worker and field.
+    out = np.empty((h, w), dtype=rows.dtype)
+    for start in range(0, h, 128):
+        region = slice(start, start + 128)
+        lo, t = j[region], y[region]
+        out[region] = rows[lo] * (1 - t) + rows[lo + 1] * t
+    return out
 
 
 @dataclass
@@ -804,6 +815,76 @@ def _load_model(cls, location, fast_local, *, da3=False):
     return _assign_checkpoint(cls, checkpoint["model_config"], checkpoint["model"])
 
 
+class _LocalBlockCache:
+    """Reuse two identical inputs of one *per-image* DINOv2 block in eval mode."""
+
+    def __init__(self):
+        self.tokens = self.output = self.prefix = None
+        self.hits = 0
+
+    def before(self, block, inputs, kwargs):
+        import torch
+
+        self.prefix = None
+        if (block.training or torch.is_grad_enabled() or len(inputs) != 1
+                or any(value is not None for value in kwargs.values())):
+            self.tokens = self.output = None
+            return
+        x = inputs[0]
+        # Run partial final windows and any other layout at the original batch size.
+        if (not torch.is_tensor(x) or x.ndim != 3 or x.size(0) != 4
+                or x.dtype != torch.float32 or x.layout != torch.strided
+                or not x.is_contiguous()):
+            self.tokens = self.output = None
+            return
+        # Match actual tokens, including positional embeddings and signed zeros.
+        prev_output = self.output
+        self.output = None
+        if (self.tokens is not None and prev_output is not None
+                and x.device == self.tokens.device
+                and torch.equal(x[:2].view(torch.int32), self.tokens.view(torch.int32))):
+            self.prefix = prev_output
+            self.hits += 1
+        self.tokens = x[2:].clone()
+        if self.prefix is not None:
+            return (x[2:],), kwargs
+
+    def after(self, block, inputs, output):
+        import torch
+
+        if self.tokens is None:
+            return
+        # DA3 writes camera tokens in place after the local prefix. Keep an
+        # independent copy and restore the full window before returning.
+        self.output = output[-2:].clone()
+        if self.prefix is not None:
+            result = torch.cat((self.prefix, output), dim=0)
+            self.prefix = None
+            return result
+
+
+def _cache_da3_blocks(stack, model, args):
+    if (args.mode != "da3_moge_fast" or not args.fast_local
+            or (args.chunk_size, args.stride) != (4, 2)):
+        return []
+    backbone = getattr(getattr(model, "model", None), "backbone", None)
+    encoder = getattr(backbone, "pretrained", None)
+    blocks = getattr(encoder, "blocks", ())
+    # Only this local prefix precedes camera conditioning, rotary positions
+    # and global attention in the validated DA3-LARGE architecture.
+    if (getattr(backbone, "name", None) != "vitl" or getattr(encoder, "alt_start", None) != 8
+            or getattr(encoder, "rope_start", None) != 8 or len(blocks) != 24):
+        return []
+    caches = []
+    for index in range(encoder.alt_start):
+        block = blocks[index]
+        cache = _LocalBlockCache()
+        stack.callback(block.register_forward_pre_hook(cache.before, with_kwargs=True).remove)
+        stack.callback(block.register_forward_hook(cache.after).remove)
+        caches.append(cache)
+    return caches
+
+
 def run_da3_chunks(model, views, args):
     """Release a view as soon as its last overlapping prediction arrives."""
     import torch
@@ -943,6 +1024,20 @@ def _fuse_aligned(windows):
     scene units enter here. Use a measured layer as pivot to avoid interpolating
     a third surface at a foreground/background disagreement.
     """
+    first = windows[0][0]
+    # A pixel depends only on the windows at that pixel. Keep the sparse
+    # validation vectors intact and bound the scratch for dense predictions.
+    if first.ndim != 2 or first.shape[0] <= 32:
+        return _fuse_region(windows)
+    depth, agreement = np.empty_like(first), np.empty_like(first)
+    for start in range(0, first.shape[0], 32):
+        region = slice(start, start + 32)
+        block = [(d[region], w[region]) for d, w in windows]
+        depth[region], agreement[region] = _fuse_region(block)
+    return depth, agreement
+
+
+def _fuse_region(windows):
     best = np.zeros_like(windows[0][0])
     pivot = np.zeros_like(best)
     for depth, weight in windows:
@@ -1170,18 +1265,22 @@ def generate(views, sparse_future, args, pool, device):
 
     before_import = time.perf_counter()
     DepthAnything3 = da3_class(args) if args.mode != "moge" else None
-    MoGeModel = moge_class(args) if moge_views else None
+    defer_moge = bool(moge_views) and args.fast_local and args.mode == "da3_moge_fast"
+    MoGeModel = moge_class(args) if moge_views and not defer_moge else None
     times = {"da3_sec": 0.0, "moge_sec": 0.0, "model_import_sec": time.perf_counter() - before_import}
 
     def load_moge_cpu():
         start = time.perf_counter()
         print(f"[MoGe] loading {args.moge_model} on CPU", flush=True)
-        cpu_model = _load_model(MoGeModel, args.moge_model, args.fast_local)
+        cls = moge_class(args) if defer_moge else MoGeModel
+        cpu_model = _load_model(cls, args.moge_model, args.fast_local)
         return cpu_model, time.perf_counter() - start
 
     # Read and construct the large ViT-L checkpoint on the host during DA3.
     # Only the producer thread touches CUDA, and only one model occupies VRAM.
-    preloaded = pool.submit(load_moge_cpu) if moge_views and args.mode == "da3_moge_fast" else None
+    preloaded = None
+    if moge_views and args.mode == "da3_moge_fast" and not defer_moge:
+        preloaded = pool.submit(load_moge_cpu)
     if DepthAnything3 is not None:
         start = time.perf_counter()
         print(f"[DA3] loading {args.da3_model} on {device}", flush=True)
@@ -1193,6 +1292,10 @@ def generate(views, sparse_future, args, pool, device):
         if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] < 7:
             model._run_model_forward = model.model.__call__
         times["da3_load_sec"] = times["da3_sec"] = time.perf_counter() - start
+        # Finish constructing DA3 before the worker imports MoGe and its CPU
+        # dependencies. This overlaps both import and weight loading with DA3.
+        if defer_moge:
+            preloaded = pool.submit(load_moge_cpu)
         chunks = _timed(run_da3_chunks(model, views, args), times, "da3_sec")
 
         def post_da3(view, pairs):
@@ -1201,9 +1304,12 @@ def generate(views, sparse_future, args, pool, device):
         # DA3 delivers a burst, unlike the smaller MoGe batches. Leave room
         # for one complete chunk of network-sized predictions so that the
         # next forward pass need not wait on the first few disk writes.
-        for item in _bounded_map(pool, max(args.chunk_size, limit), post_da3, chunks):
-            deferred[item.stats["view_id"]] = item
-        del model
+        with ExitStack() as hooks:
+            caches = _cache_da3_blocks(hooks, model, args)
+            for item in _bounded_map(pool, max(args.chunk_size, limit), post_da3, chunks):
+                deferred[item.stats["view_id"]] = item
+            times["da3_reused_block_views"] = 2 * sum(cache.hits for cache in caches)
+        del caches, model
         torch.cuda.empty_cache()
         samples = np.concatenate([item.samples for item in deferred.values()])
         limits = np.percentile(samples, [5, 95], overwrite_input=True)
@@ -1267,8 +1373,8 @@ def parse_args(argv=None):
     ap.add_argument("--colmap-dir", type=Path)
     ap.add_argument("--master-run", type=Path)
     ap.add_argument("--process-res", type=int, default=504)
-    ap.add_argument("--chunk-size", type=int, default=16)
-    ap.add_argument("--stride", type=int, default=12)
+    ap.add_argument("--chunk-size", type=int, help="DA3 window size (local fast 4, otherwise 16)")
+    ap.add_argument("--stride", type=int, help="DA3 window step (local fast 2, otherwise 12)")
     ap.add_argument("--align", choices=["scale", "affine", "local_affine"],
                     help="default local_affine for the two fast modes, otherwise affine")
     ap.add_argument("--local-grid", type=parse_grid, default=(4, 3), help="COLSxROWS, default 4x3")
@@ -1291,6 +1397,11 @@ def parse_args(argv=None):
         ap.error("--moge-min-weak-fraction must be in [0, 1]")
     if args.moge_min_weak_fraction and args.mode != "da3_moge_fast":
         ap.error("--moge-min-weak-fraction requires --mode da3_moge_fast")
+    local_fast = args.fast_local and args.mode == "da3_moge_fast"
+    if args.chunk_size is None:
+        args.chunk_size = 4 if local_fast else 16
+    if args.stride is None:
+        args.stride = 2 if local_fast else 12
     if args.fast_local:
         if args.mode != "moge" and not all((Path(args.da3_model) / name).is_file()
                                            for name in ("config.json", "model.safetensors")):

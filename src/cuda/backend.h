@@ -30,6 +30,15 @@ inline bool ProtectConverged(const Options& o) {
   return o.ext_protect_converged &&
          (o.ext_protect_legacy || (o.external_prior_apd && o.apd_taps < 25));
 }
+// The launch planner separately checks shared memory and the per-view
+// dispatch excludes Delaunay, missing priors and more than eight sources.
+inline bool SupportsCompactUpdate(const Options& o, int major, int minor) {
+  if (!o.use_external_prior || !o.external_prior_apd || o.apd_taps != 9 || !ProtectConverged(o))
+    return false;
+  if (o.spherical_refinement) return false;
+  if (!o.center_cross && !o.adaptive_propagation) return true;
+  return major == 6 && minor == 1 && o.center_cross && o.adaptive_propagation;
+}
 
 #ifdef __CUDACC__
 #define ACMMP_MATCH_POLICY __host__ __device__
@@ -104,8 +113,13 @@ struct Device {
 };
 Device Probe(int device);
 size_t FreeDeviceMemory();
+struct ApdStatistics {
+  uint64_t compact_update_launches = 0;
+  uint64_t reference_cache_hits = 0;
+};
 class Backend {
  public:
+  ApdStatistics apd;
   virtual ~Backend() = default;
   virtual void Submit(int slot, Job job) = 0;
   virtual bool Complete(int slot, float* packed, float* cost) = 0;
